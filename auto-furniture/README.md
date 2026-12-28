@@ -1,15 +1,15 @@
-# Auto Furniture (low-stat fork)
+# Auto Furniture (packing fork)
 
 This is a fork of [Auto Furniture](https://github.com/anitosq/mewgenics-mods/tree/main/mods/auto-furniture)
-by anitosq, MIT licensed, based on version 0.2.3 (upstream commit 5b28c8d). It adds a Lower
-direction for each stat, so a room can aim for low or negative values, such as a fighting room.
-All other behavior is unchanged. Report problems with this fork here, not to anitosq.
+by anitosq, MIT licensed, based on version 0.2.3 (upstream commit 5b28c8d). It packs rooms
+more tightly, so less floor and wall space is left empty, and adds a Lower direction for each
+stat, so a room can aim for low or negative values, such as a fighting room. Report problems with this fork here, not to anitosq.
 
 Arrange rooms automatically using furniture you own. Choose which stats to
 improve, set optional Min and Max values, keep pieces pinned, or return
 furniture from one room or the whole house. Includes one-step Undo.
 
-Version 0.3.0-lowstat.1 requires Windows x64, Mewgenics 1.1.21239 (Steam build 25143593),
+Version 0.4.0-pack.1 requires Windows x64, Mewgenics 1.1.21239 (Steam build 25143593),
 and [Mewjector](https://www.nexusmods.com/mewgenics/mods/218) API 3 or newer.
 
 Original: [Nexus Mods](https://www.nexusmods.com/mewgenics/mods/538) |

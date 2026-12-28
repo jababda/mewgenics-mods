@@ -21,11 +21,14 @@ static int search_stopped(void* deadline) {
 }
 static DWORD WINAPI search_worker(void* ignored) {
     (void)ignored;ULONGLONG until=GetTickCount64()+1200;
-    /* Reserve part of the same budget for utility fill; closing cancels both phases. */
+    /* Reserve part of the same budget for gap and utility fill; closing cancels every phase. */
     int utilities=0;for(int i=0;i<problem.count;i++)utilities|=problem.shape[i].utility;
-    ULONGLONG deadline=until-(utilities?100:0);
+    ULONGLONG deadline=until-100-(utilities?100:0);
     search.stop=search_stopped;search.stop_context=&deadline;
-    while(search.iterations<3000&&!af_stopped(&search))af_step(&problem,&search);
+    /* Packing is faster per trial, so let the time budget, not a trial count, end the search. */
+    while(search.iterations<20000&&!af_stopped(&search))af_step(&problem,&search);
+    deadline=until-(utilities?100:0);
+    if(!af_stopped(&search))af_fill_gaps(&problem,&search);
     deadline=until;
     if(!af_stopped(&search))af_fill_utilities(&problem,&search);
     search.stop=NULL;search.stop_context=NULL;

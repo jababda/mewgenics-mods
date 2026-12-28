@@ -104,6 +104,66 @@ static void lower_direction(AFProblem* p,AFSearch* s) {
     memset(p,0,sizeof(*p));memset(s,0,sizeof(*s));
     puts("PASS: lowered stats, hard Min floor, best-effort Max target, negative bounds, mixed directions, utility fill direction");
 }
+/* Packing: tight spots, shared failures for copies, supports appearing later, and the gap fill. */
+static void packing(AFProblem* p,AFSearch* s) {
+    /* Five 2-wide floor pieces fill a 10-wide floor only if none leaves a 1-cell gap. */
+    memset(p,0,sizeof(*p));p->width=10;p->height=3;p->count=5;p->selected=1;
+    for(int x=0;x<10;x++)p->grid[2*10+x]=2;
+    for(int i=0;i<5;i++) {
+        AFShape* a=&p->shape[i];a->stats[0]=1;
+        for(int x=0;x<2;x++){a->cells[a->count++]=(AFCell){(unsigned char)x,0,1};a->cells[a->count++]=(AFCell){(unsigned char)x,1,3};}
+        a->solid=2;
+    }
+    run(p,s);assert(s->best.used==5&&s->best.stats[0]==5&&af_rebuild(p,&s->best,s->grid,0));
+    /* Contact scoring puts a lone piece against a wall, never in open floor. */
+    for(int seed=1;seed<40;seed++) {
+        p->count=1;assert(af_start(p,s,NULL));s->random=(uint32_t)seed*2654435761u|1;
+        memset(&s->trial,0,sizeof(s->trial));assert(af_rebuild_checked(p,&s->trial,s->grid,1,NULL));
+        s->iterations=1;s->order[0]=0;af_place(p,s,0);
+        assert(s->trial.used==1);
+        int left=s->trial.placement[0].x+(s->trial.placement[0].sx<0?-1:0);
+        assert(left==0||left==8);
+    }
+    /* A piece that needs a surface is retried once a table makes one, even after a failed copy. */
+    memset(p,0,sizeof(*p));p->width=3;p->height=4;p->count=3;p->selected=1;
+    for(int i=0;i<2;i++) {
+        AFShape* cup=&p->shape[i];cup->stats[0]=5;cup->solid=1;cup->count=2;
+        cup->cells[0]=(AFCell){0,0,1};cup->cells[1]=(AFCell){0,1,3};
+    }
+    AFShape* table=&p->shape[2];table->stats[0]=1;table->solid=6;
+    for(int x=0;x<3;x++) {
+        table->cells[table->count++]=(AFCell){(unsigned char)x,0,2};
+        table->cells[table->count++]=(AFCell){(unsigned char)x,1,1};
+    }
+    assert(af_start(p,s,NULL)&&s->geometry[1]==0&&s->geometry[2]==2&&s->needs_surface[0]&&s->makes_surface[2]);
+    memset(&s->trial,0,sizeof(s->trial));assert(af_rebuild_checked(p,&s->trial,s->grid,1,NULL));
+    s->order[0]=0;s->order[1]=1;s->order[2]=2;s->iterations=1;af_place(p,s,0);
+    assert(s->trial.used==3&&s->trial.stats[0]==11);
+    /* Gap fill adds pieces that only help, skips pieces that hurt or add nothing, and keeps limits. */
+    memset(p,0,sizeof(*p));p->width=4;p->height=1;p->count=4;p->selected=1;
+    for(int i=0;i<4;i++){p->shape[i].count=p->shape[i].solid=1;p->shape[i].cells[0]=(AFCell){0,0,1};}
+    p->shape[0].stats[0]=3;p->shape[1].stats[1]=2;p->shape[2].stats[0]=4;p->shape[2].stats[2]=-1;
+    assert(af_start(p,s,NULL));af_fill_gaps(p,s);
+    assert(s->best.used==2&&s->best.placement[0].used&&s->best.placement[1].used&&
+           !s->best.placement[2].used&&!s->best.placement[3].used&&af_rebuild(p,&s->best,s->grid,0));
+    AFLayout filled=s->best;af_fill_gaps(p,s);assert(!memcmp(&filled,&s->best,sizeof(filled)));
+    p->caps=1;p->maximum[0]=2;assert(af_start(p,s,NULL));af_fill_gaps(p,s);
+    assert(s->best.used==1&&s->best.placement[1].used);
+    p->caps=0;p->lower=1;assert(af_start(p,s,NULL));af_fill_gaps(p,s);
+    assert(s->best.used==1&&s->best.placement[1].used);
+    /* Utility pieces stay with the utility fill. */
+    p->lower=0;p->shape[0].utility=1;assert(af_start(p,s,NULL));af_fill_gaps(p,s);
+    assert(!s->best.placement[0].used&&s->best.placement[1].used);
+    /* A crowded inventory of copies that cannot fit is skipped after one try per geometry. */
+    memset(p,0,sizeof(*p));p->width=p->height=64;p->count=AF_ITEMS;p->selected=1;
+    for(int i=0;i<AF_ITEMS;i++) {
+        AFShape* a=&p->shape[i];a->stats[0]=1;a->solid=a->count=1;a->cells[0]=(AFCell){0,0,3};
+    }
+    p->shape[AF_ITEMS-1].cells[0].value=1;
+    assert(af_start(p,s,NULL));af_step(p,s);assert(s->best.used==1&&s->best.placement[AF_ITEMS-1].used);
+    memset(p,0,sizeof(*p));memset(s,0,sizeof(*s));
+    puts("PASS: tight packing, wall contact, shared geometry failures, late supports, gap fill direction, limits and utilities, crowded inventories");
+}
 int main(void) {
     AFProblem* p=calloc(1,sizeof(*p));AFSearch* s=calloc(1,sizeof(*s));assert(p&&s);
     performance_regressions(p,s);
@@ -273,5 +333,6 @@ int main(void) {
     p->width=2;af_fill_utilities(p,s);
     assert(s->best.used==2&&s->best.placement[0].x==1&&af_rebuild(p,&s->best,s->grid,0));
     lower_direction(p,s);
+    packing(p,s);
     free(s);free(p);puts("PASS: five-stat scoring, Appeal targets/caps, empty/zero, range correction, scarcity, secondary fill, utility gap fill, support, bounds, reserved cells, overlap, input validation, horizontal-only flips, legacy inverted layouts");
 }

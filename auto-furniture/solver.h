@@ -9,6 +9,15 @@
 #define AF_CELLS 4096
 #define AF_STATS 5
 #define AF_ALL_STATS ((1u<<AF_STATS)-1)
+#ifndef AF_RANDOM_EVERY
+#define AF_RANDOM_EVERY 3
+#endif
+#ifndef AF_BAND_PERCENT
+#define AF_BAND_PERCENT 80
+#endif
+#ifndef AF_EVALUATIONS
+#define AF_EVALUATIONS 100000
+#endif
 typedef struct { unsigned char x,y,value; } AFCell;
 typedef struct {
     AFCell cells[576];
@@ -35,6 +44,10 @@ typedef struct {
     int order[AF_ITEMS];
     double priority[AF_ITEMS];
     double area_divisor[5][AF_ITEMS];
+    /* Pieces with identical cells share a geometry id, so one failed fit covers every copy. */
+    int geometry[AF_ITEMS];
+    unsigned char needs_surface[AF_ITEMS],makes_surface[AF_ITEMS];
+    unsigned failed[AF_ITEMS];
     int (*stop)(void*);
     void* stop_context;
     uint32_t random;
@@ -197,6 +210,15 @@ static int af_start(const AFProblem* p,AFSearch* search,const AFLayout* initial)
     memset(search,0,sizeof(*search));search->random=0x9145ab13;
     for(int phase=0;phase<5;phase++)for(int i=0;i<p->count;i++)
         search->area_divisor[phase][i]=pow(fmax(1,p->shape[i].solid),0.3+phase*0.2);
+    for(int i=0;i<p->count;i++) {
+        const AFShape* a=&p->shape[i];search->geometry[i]=i;
+        for(int c=0;c<a->count;c++) {
+            if(a->cells[c].value==3)search->needs_surface[i]=1;
+            if(a->cells[c].value==2)search->makes_surface[i]=1;
+        }
+        for(int j=0;j<i;j++)if(search->geometry[j]==j&&p->shape[j].count==a->count&&
+            !memcmp(p->shape[j].cells,a->cells,(size_t)a->count*sizeof(AFCell))){search->geometry[i]=j;break;}
+    }
     if(initial)search->best=*initial;
     if(!af_rebuild(p,&search->best,search->grid,0))return 0;
     /* Old builds could invert furniture. Do not seed new layouts with those pieces. */
@@ -207,39 +229,68 @@ static void af_keep(const AFProblem* p,AFSearch* s) {
     int cmp=af_compare(p,s->trial.stats,s->best.stats);
     if(cmp>0||(cmp==0&&s->trial.used<s->best.used))s->best=s->trial;
 }
-static void af_place(const AFProblem* p,AFSearch* s,int fill_utilities) {
-    unsigned evaluations=0;
+/* Gain in the direction each stat should move: up when raised or unselected, down when lowered. */
+static double af_gain(const AFProblem* p,int j,double value) {return af_lowered(p,j)?-value:value;}
+/* Mode 0 searches, mode 1 adds utility pieces, mode 2 fills leftover gaps with pieces that only help.
+   Spots are scored by how many edges of the piece touch walls, floor, blocked cells or other
+   furniture, so pieces pack together and free space stays in one usable area. */
+static void af_place(const AFProblem* p,AFSearch* s,int mode) {
+    unsigned evaluations=0,surfaces=1;
+    /* Copies of the same geometry fail together until a new surface appears. */
+    memset(s->failed,0,(size_t)p->count*sizeof(*s->failed));
+    signed char edge[576*4][2];
     int progress=1;
     while(progress) {
         progress=0;
         for(int at=0;at<p->count;at++) {
             if(!(at%64)&&af_stopped(s))return;
             int i=s->order[at];if(s->trial.placement[i].used)continue;
+            int g=s->geometry[i];
+            if(s->failed[g]&&(!s->needs_surface[i]||s->failed[g]==surfaces))continue;
             const AFShape* shape=&p->shape[i];AFPlacement choice={0};unsigned options=0;
-            if(fill_utilities) {
-                if(!shape->utility)continue;
-                int safe=1;
+            if(mode) {
+                if(mode==1?!shape->utility:shape->utility)continue;
+                int safe=1,helps=0;
                 /* Never work against any stat's direction or cross a limit. */
-                for(int j=0;j<AF_STATS;j++)if((af_lowered(p,j)?shape->stats[j]>0:shape->stats[j]<0)||
-                    af_over_limit(p,j,s->trial.stats[j]+shape->stats[j])>1e-8)safe=0;
-                if(!safe)continue;
+                for(int j=0;j<AF_STATS;j++) {
+                    if(af_gain(p,j,shape->stats[j])<0||af_over_limit(p,j,s->trial.stats[j]+shape->stats[j])>1e-8)safe=0;
+                    if(af_gain(p,j,shape->stats[j])>0)helps=1;
+                }
+                if(!safe||(mode==2&&!helps))continue;
             }
-            int flip=(int)(af_random(s)%2),reverse=(int)(af_random(s)%2);
-            for(int orient=0;orient<2;orient++) {
+            /* Mode 0 keeps one pass in three random, so restarts still explore unusual layouts. */
+            int random=!mode&&s->iterations%AF_RANDOM_EVERY==0;
+            int edges=0;
+            if(!random) {
+                unsigned char mask[24][24]={{0}};
+                for(int c=0;c<shape->count;c++)mask[shape->cells[c].y][shape->cells[c].x]=1;
+                static const int dir[4][2]={{1,0},{-1,0},{0,1},{0,-1}};
+                for(int c=0;c<shape->count;c++) {
+                    AFCell cell=shape->cells[c];if(cell.value==3||cell.value==4)continue;
+                    for(int d=0;d<4;d++) {
+                        int nx=cell.x+dir[d][0],ny=cell.y+dir[d][1];
+                        if(nx<0||ny<0||nx>=24||ny>=24||!mask[ny][nx]){edge[edges][0]=(signed char)nx;edge[edges++][1]=(signed char)ny;}
+                    }
+                }
+            }
+            int flip=(int)(af_random(s)%2),reverse=(int)(af_random(s)%2),best=-1,complete=1;
+            for(int orient=0;orient<2&&complete;orient++) {
                 int sx=((orient+flip)&1)?-1:1,sy=1;
                 int xmin=-23,xmax=p->width+22,ymin=-23,ymax=p->height+22;
                 for(int c=0;c<shape->count;c++) {
                     int dx=shape->cells[c].x*sx,dy=shape->cells[c].y*sy;
-                    if(-dx>xmin)xmin=-dx;if(p->width-1-dx<xmax)xmax=p->width-1-dx;
-                    if(-dy>ymin)ymin=-dy;if(p->height-1-dy<ymax)ymax=p->height-1-dy;
+                    if(-dx>xmin)xmin=-dx;
+                    if(p->width-1-dx<xmax)xmax=p->width-1-dx;
+                    if(-dy>ymin)ymin=-dy;
+                    if(p->height-1-dy<ymax)ymax=p->height-1-dy;
                 }
-                for(int y=ymin;y<=ymax;y++)for(int xx=xmin;xx<=xmax;xx++) {
+                for(int y=ymin;y<=ymax&&complete;y++)for(int xx=xmin;xx<=xmax;xx++) {
                     /* Keep a single trial bounded even with huge modded inventories. */
-                    if(++evaluations>100000)return;
+                    if(++evaluations>AF_EVALUATIONS){complete=0;break;}
                     if(!(evaluations%256)&&af_stopped(s))return;
                     int x=reverse?xmax-(xx-xmin):xx;AFPlacement v={x,y,sx,sy,1};
                     if(!af_fits(p,s->grid,shape,v))continue;
-                    if(fill_utilities) {
+                    if(mode) {
                         /* Do not overwrite existing type-1 occupancy with a type-5 overlay. */
                         int overlap=0;
                         for(int c=0;c<shape->count;c++)if(shape->cells[c].value==5&&
@@ -247,15 +298,30 @@ static void af_place(const AFProblem* p,AFSearch* s,int fill_utilities) {
                         if(overlap)continue;
                     }
                     options++;
-                    if(!choice.used||af_random(s)%options==0)choice=v;
-                    if(fill_utilities||s->iterations%3==0)goto found;
+                    if(random) {
+                        if(!choice.used||af_random(s)%options==0)choice=v;
+                        continue;
+                    }
+                    int score=0;
+                    for(int e=0;e<edges;e++) {
+                        int ex=x+edge[e][0]*sx,ey=y+edge[e][1];
+                        if(ex<0||ey<0||ex>=p->width||ey>=p->height)score++;
+                        else {unsigned char cell=s->grid[ey*p->width+ex];score+=cell==1||cell==2||cell>=5;}
+                    }
+                    if(score>best){best=score;choice=v;options=1;}
+                    else if(score==best&&af_random(s)%++options==0)choice=v;
                 }
             }
-found:
-            if(!choice.used)continue;
+            if(!choice.used) {
+                if(complete)s->failed[g]=surfaces;
+                if(evaluations>AF_EVALUATIONS)return;
+                continue;
+            }
             s->trial.placement[i]=choice;af_stamp(p,s->grid,shape,choice);s->trial.used++;progress++;
+            if(s->makes_surface[i])surfaces++;
             for(int j=0;j<AF_STATS;j++)s->trial.stats[j]+=shape->stats[j];
-            if(fill_utilities)s->best=s->trial;else af_keep(p,s);
+            if(mode)s->best=s->trial;else af_keep(p,s);
+            if(evaluations>AF_EVALUATIONS)return;
         }
     }
 }
@@ -284,8 +350,20 @@ static void af_step(const AFProblem* p,AFSearch* s) {
     memset(&s->trial,0,sizeof(s->trial));
     if(s->iterations%4) {
         s->trial=s->best;
-        unsigned remove=15+af_random(s)%70;
-        for(int i=0;i<p->count;i++)if(af_random(s)%100<remove)s->trial.placement[i].used=0;
+        if(af_random(s)%100<AF_BAND_PERCENT) {
+            /* Clear a band of columns and repack it, which scattered removals rarely free up. */
+            int span=1+p->width*(int)(20+af_random(s)%50)/100,x0=(int)(af_random(s)%(unsigned)p->width)-span/2;
+            for(int i=0;i<p->count;i++)if(s->trial.placement[i].used) {
+                AFPlacement v=s->trial.placement[i];const AFShape* shape=&p->shape[i];
+                for(int c=0;c<shape->count;c++) {
+                    int x=v.x+shape->cells[c].x*v.sx;
+                    if(x>=x0&&x<x0+span){s->trial.placement[i].used=0;break;}
+                }
+            }
+        } else {
+            unsigned remove=15+af_random(s)%70;
+            for(int i=0;i<p->count;i++)if(af_random(s)%100<remove)s->trial.placement[i].used=0;
+        }
     }
     if(!af_rebuild_checked(p,&s->trial,s->grid,1,s))return;
     af_keep(p,s);
@@ -302,6 +380,21 @@ static void af_step(const AFProblem* p,AFSearch* s) {
     if(!af_order(s,p->count))return;
     af_place(p,s,0);
     s->iterations++;
+}
+/* Last pass: try every unused non-utility piece that raises some stat and lowers none,
+   best value per cell first, in the tightest spot left. Adds only, so Best found never gets worse. */
+static void af_fill_gaps(const AFProblem* p,AFSearch* s) {
+    if(af_stopped(s))return;
+    if(!af_within_caps(p,s->best.stats))return;
+    s->trial=s->best;
+    if(!af_rebuild_checked(p,&s->trial,s->grid,0,s))return;
+    for(int i=0;i<p->count;i++) {
+        double value=0;
+        for(int j=0;j<AF_STATS;j++)value+=af_gain(p,j,p->shape[i].stats[j])*((p->selected&(1u<<j))?10:1);
+        s->order[i]=i;s->priority[i]=value/fmax(1,p->shape[i].solid);
+    }
+    if(!af_order(s,p->count))return;
+    af_place(p,s,2);
 }
 static void af_fill_utilities(const AFProblem* p,AFSearch* s) {
     if(af_stopped(s))return;
