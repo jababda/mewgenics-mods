@@ -37,6 +37,7 @@ def main():
                     str(ROOT / "src/main.c"), str(ROOT / "src/front_logic.c"), "-o", str(dll)], check=True)
 
     files = {"CatToFront.dll": dll, "LICENSE.txt": ROOT / "LICENSE",
+             "THIRD_PARTY_NOTICES.md": ROOT / "THIRD_PARTY_NOTICES.md",
              "cat_to_front.ini": ROOT / "cat_to_front.ini", "description.json": ROOT / "description.json"}
     archive = dist / f"CatToFront-{VERSION}.zip"
     with zipfile.ZipFile(archive, "w") as z:
