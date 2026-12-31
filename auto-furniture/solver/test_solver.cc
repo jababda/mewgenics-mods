@@ -1,13 +1,20 @@
 // Solver tests. AFProblem is several MB, so problems live on the heap.
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
+#include <thread>
 #include "goal.h"
+#include "placements.h"
 #include "problem.h"
+#include "quick.h"
 
 #define CHECK(condition) \
     do { if (!(condition)) { std::printf("FAIL line %d: %s\n", __LINE__, #condition); std::exit(1); } } while (0)
@@ -196,6 +203,228 @@ void read_reports_any_failure() {
     CHECK(!read && !error.empty());
 }
 
+// A problem with an empty room, the given goal and a short quick start.
+std::unique_ptr<Problem> room(int width, int height, unsigned selected, unsigned lower) {
+    auto problem = std::make_unique<Problem>();
+    problem->rules.width = width;
+    problem->rules.height = height;
+    problem->rules.selected = selected;
+    problem->rules.lower = lower;
+    problem->threads = 2;
+    problem->seconds = 120;
+    problem->quick_seconds = 0.1;
+    return problem;
+}
+
+void add_piece(Problem& problem, std::initializer_list<AFCell> cells, int stat, double value) {
+    AFShape& shape = problem.rules.shape[problem.rules.count++];
+    for (const AFCell& cell : cells) {
+        shape.cells[shape.count++] = cell;
+        if (cell.value <= 2 || cell.value == 5) shape.solid++;
+    }
+    shape.stats[stat] = value;
+}
+
+void place(Problem& problem, int piece, int x, int y) {
+    problem.current.placement[piece] = {x, y, 1, 1, 1};
+}
+
+void layout_stats(const AFProblem& rules, const Layout& layout, double stats[AF_STATS]) {
+    for (int j = 0; j < AF_STATS; j++) stats[j] = rules.base[j];
+    for (const Placed& placed : layout)
+        for (int j = 0; j < AF_STATS; j++) stats[j] += rules.shape[placed.index].stats[j];
+}
+
+// Places the layout one piece at a time, as the game would.
+bool places_in_order(const AFProblem& rules, const Layout& layout) {
+    unsigned char grid[AF_CELLS];
+    std::copy(rules.grid, rules.grid + AF_CELLS, grid);
+    std::vector<bool> used(rules.count);
+    for (const Placed& placed : layout) {
+        if (placed.index < 0 || placed.index >= rules.count || used[placed.index]) return false;
+        used[placed.index] = true;
+        const AFPlacement spot = {placed.x, placed.y, placed.sx, 1, 1};
+        if (!af_fits(&rules, grid, &rules.shape[placed.index], spot)) return false;
+        af_stamp(&rules, grid, &rules.shape[placed.index], spot);
+    }
+    return true;
+}
+
+Score layout_score(const AFProblem& rules, const Layout& layout) {
+    double stats[AF_STATS];
+    layout_stats(rules, layout, stats);
+    return score(rules, stats);
+}
+
+bool layout_allowed(const AFProblem& rules, const Layout& layout) {
+    double stats[AF_STATS];
+    layout_stats(rules, layout, stats);
+    return allowed(rules, stats);
+}
+
+// Runs the quick start and checks every report: placeable, allowed and strictly better.
+std::optional<Layout> checked_quick(const Problem& problem) {
+    std::atomic<bool> stop{false};
+    std::optional<Score> last;
+    Layout reported;
+    std::atomic<int> inside{0};
+    auto best = quick_search(problem, stop, [&](const Layout& layout, Score value) {
+        CHECK(inside.fetch_add(1) == 0);
+        CHECK(places_in_order(problem.rules, layout));
+        CHECK(layout_allowed(problem.rules, layout));
+        const Score real = layout_score(problem.rules, layout);
+        CHECK(real.shortfall == value.shortfall && real.total == value.total);
+        CHECK(!last || value.better(*last));
+        last = value;
+        reported = layout;
+        inside.fetch_sub(1);
+    });
+    CHECK(best.has_value() == last.has_value());
+    if (best) {
+        CHECK(places_in_order(problem.rules, *best));
+        CHECK(!last->better(layout_score(problem.rules, *best)));
+        CHECK(!layout_score(problem.rules, *best).better(*last));
+    }
+    return best;
+}
+
+void placements_group_identical_pieces() {
+    auto problem = room(3, 1, bit(APPEAL), 0);
+    // Two equal blocks with their cells listed in a different order, and one that differs in stats.
+    add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, 1);
+    add_piece(*problem, {{1, 0, 1}, {0, 0, 1}}, APPEAL, 1);
+    add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, 2);
+    const Placements list = list_placements(problem->rules);
+    CHECK(list.kinds.size() == 2);
+    CHECK((list.kinds[0].pieces == std::vector<int>{0, 1}));
+    // Mirroring a symmetric block covers the same squares, so each kind has two positions.
+    CHECK(list.kinds[0].count == 2 && list.kinds[1].count == 2 && list.all.size() == 4);
+    CHECK(list.kinds[1].first == 2 && list.all[2].kind == 1);
+    CHECK(list.all[0].cells[0].x == 0 && list.all[0].cells[1].x == 1);
+}
+
+void quick_never_worse() {
+    // The big block already in place beats the small one that could replace it.
+    auto problem = room(2, 1, bit(APPEAL), 0);
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 1);
+    add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, 9);
+    place(*problem, 1, 0, 0);
+    const auto best = checked_quick(*problem);
+    CHECK(best && layout_score(problem->rules, *best).total == 9);
+    CHECK(best->size() == 1 && (*best)[0].index == 1);
+}
+
+void quick_valid() {
+    std::mt19937 random(7);
+    auto pick = [&](int n) { return static_cast<int>(random() % n); };
+    int placed = 0;
+    for (int round = 0; round < 20; round++) {
+        const unsigned selected = 1 + pick(31);
+        auto problem = room(3 + pick(5), 2 + pick(4), selected, selected & pick(32));
+        problem->threads = 4;
+        problem->quick_seconds = 0.05;
+        AFProblem& rules = problem->rules;
+        for (int i = 0; i < rules.width * rules.height; i++)
+            rules.grid[i] = static_cast<unsigned char>(i < rules.width && pick(2) ? 2 : pick(8) ? 0 : 6);
+        rules.targets = selected & pick(32);
+        rules.caps = selected & pick(32) & ~rules.targets;
+        for (int j = 0; j < AF_STATS; j++) {
+            rules.minimum[j] = pick(5) - 4;
+            rules.maximum[j] = pick(5);
+        }
+        const int pieces = 1 + pick(10);
+        for (int i = 0; i < pieces; i++) {
+            // A base that needs a surface, and a body that may offer one above it.
+            const unsigned char foot = static_cast<unsigned char>(pick(2) ? 3 : 1);
+            const unsigned char top = static_cast<unsigned char>(pick(2) ? 2 : pick(2) ? 1 : 4);
+            add_piece(*problem, {{0, 0, foot}, {0, 1, top}, {1, 1, 1}}, pick(AF_STATS), pick(7) - 3);
+            rules.shape[i].stats[pick(AF_STATS)] += pick(5) - 2;
+        }
+        const auto best = checked_quick(*problem);
+        if (best) placed += static_cast<int>(best->size());
+    }
+    CHECK(placed > 0);
+}
+
+// A piece that hangs from another must be listed after it.
+void quick_stacks_furniture() {
+    auto problem = room(1, 3, bit(APPEAL), 0);
+    add_piece(*problem, {{0, 0, 3}, {0, 1, 1}}, APPEAL, 5);
+    add_piece(*problem, {{0, 0, 2}}, APPEAL, 1);
+    const auto best = checked_quick(*problem);
+    CHECK(best && best->size() == 2 && (*best)[0].index == 1);
+}
+
+void quick_reaches_targets() {
+    // Comfort is lowered to 0 and Appeal must reach 4: only the two quiet pieces do both.
+    auto problem = room(2, 1, bit(COMFORT) | bit(APPEAL), bit(COMFORT));
+    problem->rules.targets = bit(APPEAL);
+    problem->rules.minimum[APPEAL] = 4;
+    add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, 5);
+    problem->rules.shape[0].stats[COMFORT] = 3;
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 2);
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 2);
+    const auto best = checked_quick(*problem);
+    CHECK(best && layout_score(problem->rules, *best).shortfall == 0);
+    CHECK(layout_score(problem->rules, *best).total == 4);
+}
+
+// The big piece is worth far more than the penalty the weights give its Evolution, yet the
+// goal can only be met without it.
+void quick_leaves_out_harmful() {
+    auto problem = room(1, 1, bit(EVOLUTION) | bit(APPEAL), bit(EVOLUTION));
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 5);
+    problem->rules.shape[0].stats[EVOLUTION] = 1;
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 1);
+    const auto best = checked_quick(*problem);
+    CHECK(best && layout_score(problem->rules, *best).shortfall == 0);
+    CHECK(layout_score(problem->rules, *best).total == 1);
+}
+
+void quick_stops() {
+    auto problem = room(8, 4, bit(APPEAL), 0);
+    for (int i = 0; i < 40; i++) add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, i);
+    problem->quick_seconds = 30;
+    std::atomic<bool> stop{false};
+    std::chrono::steady_clock::time_point stopped;
+    std::thread stopper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        stopped = std::chrono::steady_clock::now();
+        stop = true;
+    });
+    const auto best = quick_search(*problem, stop, [](const Layout&, Score) {});
+    const auto returned = std::chrono::steady_clock::now();
+    stopper.join();
+    CHECK(best && returned - stopped < std::chrono::milliseconds(250));
+}
+
+void quick_starts_over_limit() {
+    auto problem = room(2, 1, bit(APPEAL), 0);
+    problem->rules.caps = bit(APPEAL);
+    problem->rules.maximum[APPEAL] = 5;
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 4);
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 4);
+    place(*problem, 0, 0, 0);
+    place(*problem, 1, 1, 0);
+    const auto best = checked_quick(*problem);
+    CHECK(best && layout_score(problem->rules, *best).total == 4);
+}
+
+// An empty room can be the answer, and is not the same as finding nothing.
+void quick_tells_empty_from_none() {
+    auto problem = room(1, 1, bit(COMFORT), bit(COMFORT));
+    add_piece(*problem, {{0, 0, 1}}, COMFORT, 3);
+    place(*problem, 0, 0, 0);
+    const auto empty = checked_quick(*problem);
+    CHECK(empty && empty->empty());
+    problem->rules.selected = bit(APPEAL);
+    problem->rules.lower = 0;
+    problem->rules.caps = bit(APPEAL);
+    problem->rules.maximum[APPEAL] = 5;
+    problem->rules.base[APPEAL] = 6;
+    CHECK(!checked_quick(*problem));
+}
+
 }  // namespace
 
 int main() {
@@ -207,5 +436,14 @@ int main() {
     goal_exact_edges();
     read_round_trip();
     read_reports_any_failure();
-    std::printf("PASS: goals and problem reading\n");
+    placements_group_identical_pieces();
+    quick_never_worse();
+    quick_valid();
+    quick_stacks_furniture();
+    quick_reaches_targets();
+    quick_leaves_out_harmful();
+    quick_stops();
+    quick_starts_over_limit();
+    quick_tells_empty_from_none();
+    std::printf("PASS: goals, problem reading, placements and quick start\n");
 }
