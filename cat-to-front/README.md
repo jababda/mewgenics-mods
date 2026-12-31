@@ -1,4 +1,4 @@
-# Cat To Front (Mewgenics DLL mod, v0.2.1)
+# Cat To Front (Mewgenics DLL mod, v0.3.0)
 
 When cats pile up in a house room, the cat you point at or pick is drawn on top of the others,
 and it stays on top after the mouse moves away until you pick another cat.
@@ -9,7 +9,7 @@ move the cat in the room.
 ## Install (Vortex)
 
 1. Needs Mewjector (API 3) and, for DLLs inside mod folders, the Mewjector Bridge Vortex add-on.
-2. Drag `CatToFront-0.2.1.zip` into Vortex's Mods page, enable it, deploy.
+2. Drag `CatToFront-0.3.0.zip` into Vortex's Mods page, enable it, deploy.
 3. Start the game, go to the house, hover or click a cat that sits behind others.
 4. Look in `<game folder>\mod_logs\chainloader.log` for `[CatToFront]` lines.
 
@@ -30,10 +30,14 @@ Only Mewgenics 1.1.21239 is supported. On any other build the mod logs
   cat's Position with an extreme y. If layer 0x11 has cats, that layer is drawn from the
   mod's copy of its items with the highlighted cat added last.
   All of this is undone right after the draw.
+- The game picks the cat whose centre is nearest the mouse, whatever is painted on top. The mod also
+  hooks the game's "which shapes are at this point" query and, only for the house's mouse handler,
+  answers with the front cat alone when it is one of them. To reach a cat behind it, move the mouse
+  off the front cat and onto a visible part of the other one.
 - To tell cats from furniture, it finds the `HouseCat` objects in the House scene (as Quick
   Cleanup does) and learns which pointer inside a HouseCat leads to its drawing.
-- It reads game memory only through checked reads and writes only to the render layer's item list,
-  which the game rebuilds every frame. The cat itself is never changed.
+- It reads game memory only through checked reads and writes only to the render layer's item list
+  and the mouse query's answer, which the game rebuilds every frame. The cat itself is never changed.
 
 ## What still needs checking in the real game
 
@@ -45,6 +49,7 @@ confirmed in the game with 0.2.0. The log lines that matter:
   If it says `0 cats linked`, set `RequireCatMatch=0` in `cat_to_front.ini` to test anyway.
 - `Front cat 0x... was painted 212 of 212 in layer 0x10`: the two numbers must be equal, in layer
   0x10 and in 0x11.
+- `Mouse is over N shapes; front cat ...`: whether the front cat was picked or the game chose.
 - `Probe n: ...` followed by one line per layer: shows which layer holds the cats (`cats` > 0),
   whether it is sorted, its mode, and whether any layer has `highlighted` > 0.
 - `Front cat is now 0x...`: the mod picked a cat. If this never appears while hovering cats,
@@ -57,6 +62,7 @@ confirmed in the game with 0.2.0. The log lines that matter:
 |---|---|---|
 | Enabled | 1 | 0 turns the mod off |
 | Sticky | 1 | last highlighted cat stays on top |
+| PickFrontCat | 1 | the front cat is the one you hover and click when it is under the mouse |
 | RequireCatMatch | 1 | only cats come forward, not furniture being placed |
 | HighlightModes | 8 | draw modes that count as the outline mask (bit mask) |
 | MaxHighlighted | 2 | more highlighted cats than this at once = unclear, change nothing |

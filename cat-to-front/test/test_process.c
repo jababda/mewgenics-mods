@@ -236,6 +236,57 @@ static void test_house_layers(void)
     check_restored();
 }
 
+/* ---- the mouse query ---- */
+static void** qshapes;
+static uint32_t qcount;
+static ShapeList* fake_query(void* space, ShapeList* out, const void* point, void* filter)
+{
+    (void)space; (void)point; (void)filter;
+    out->capacity = 4; out->count = qcount; out->items = qshapes;
+    return out;
+}
+
+static void test_hover(void)
+{
+    uint8_t *cats[3] = { catA, catB, catC }, *shapes[3], *wall;
+    ShapeList* out = fake_alloc(sizeof(*out));
+    int i;
+    qshapes = fake_alloc(4 * sizeof(void*));
+    for (i = 0; i < 3; ++i) { /* shape -> entity -> components, the HouseCat not being the first */
+        uint8_t *entity = fake_alloc(0x100), *comps = fake_alloc(0x40), *other = fake_alloc(0x100);
+        shapes[i] = fake_alloc(0x100);
+        AT(shapes[i], OFF_COMPONENT_CONTEXT, void*) = entity;
+        AT(comps, 0, void*) = other; AT(comps, 8, void*) = NULL; AT(comps, 16, void*) = cats[i];
+        AT(entity, OFF_ENTITY_COMPONENT_COUNT, uint32_t) = 3;
+        AT(entity, OFF_ENTITY_COMPONENTS, void*) = comps;
+    }
+    wall = fake_alloc(0x100); /* a shape without an entity */
+    g_origQuery = fake_query;
+    g_rndOff = 0x60;
+    g_target = rB;
+
+    /* front cat B is one of the cats under the mouse: only B is left to pick */
+    qshapes[0] = shapes[0]; qshapes[1] = wall; qshapes[2] = shapes[1]; qshapes[3] = shapes[2]; qcount = 4;
+    fake_query(NULL, out, NULL, NULL);
+    keep_front_cat(out);
+    assert(out->count == 1 && out->items[0] == shapes[1]);
+
+    /* B is not under the mouse: the game chooses as usual */
+    qshapes[0] = shapes[0]; qshapes[1] = shapes[2]; qcount = 2;
+    fake_query(NULL, out, NULL, NULL);
+    keep_front_cat(out);
+    assert(out->count == 2 && out->items[0] == shapes[0] && out->items[1] == shapes[2]);
+
+    /* no front cat, unknown cat layout, or an empty list: nothing changes */
+    qshapes[0] = shapes[1]; qshapes[1] = shapes[0];
+    g_target = NULL; keep_front_cat(out); assert(out->count == 2);
+    g_target = rB; g_rndOff = -1; keep_front_cat(out); assert(out->count == 2);
+    g_rndOff = 0x60; out->count = 0; keep_front_cat(out); assert(out->count == 0);
+
+    /* the same query made by other game code is not touched */
+    assert(hook_point_query(NULL, out, NULL, NULL) == out && out->count == 2);
+}
+
 int main(void)
 {
     uint8_t *md, *dir, *scenes, *other, *list, *data, *queue;
@@ -344,6 +395,7 @@ int main(void)
     assert(drawn_on_top() == rA);
 
     test_house_layers();
+    test_hover();
 
     printf("all process tests passed (%d log lines)\n", g_logLines);
     return 0;

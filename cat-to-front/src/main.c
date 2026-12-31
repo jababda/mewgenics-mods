@@ -15,6 +15,10 @@
  *  - Hooking Camera::render and Camera::RenderOneLayer lets us do this just before the sort and undo
  *    it right after the draw. The cat itself never changes.
  *
+ * Picking: the game takes the cat whose centre is nearest the mouse, whatever is painted on top. We
+ * hook its "which shapes are at this point" query and, when the front cat is among them, leave only
+ * that cat in the answer. So the cat you see on top is the one you hover, click and grab.
+ *
  * Every game read goes through mem_ok() (VirtualQuery), so a wrong guess about memory logs and
  * does nothing instead of crashing. See README.md for the probe log and settings.
  */
@@ -27,8 +31,15 @@
 #include "offsets.h"
 #include "front_logic.h"
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#define RETURN_ADDRESS() _ReturnAddress()
+#else
+#define RETURN_ADDRESS() __builtin_return_address(0)
+#endif
+
 #define MOD_NAME        "CatToFront"
-#define MOD_VERSION     "0.2.1"
+#define MOD_VERSION     "0.3.0"
 #define MAX_CATS        512
 #define MAX_HL          16
 #define MAX_OWNED       512
@@ -41,13 +52,17 @@ static MewjectorAPI g_mj;
 static UINT_PTR     g_base;
 
 /* ---- settings (cat_to_front.ini next to the DLL) ---- */
-static int g_enabled = 1, g_sticky = 1, g_requireCat = 1, g_hlModes = (1 << 3), g_maxHl = 2, g_probe = 1;
+static int g_enabled = 1, g_sticky = 1, g_requireCat = 1, g_hlModes = (1 << 3), g_maxHl = 2, g_probe = 1, g_pickFront = 1;
 
 /* ---- state ---- */
 typedef void (*fn_cam_render)(void* cam);
 typedef void (*fn_cam_one_layer)(void* cam, int layer);
 static fn_cam_render    g_origRender;
 static fn_cam_one_layer g_origOneLayer;
+
+typedef struct { uint32_t capacity, count; void** items; } ShapeList;
+typedef ShapeList* (*fn_point_query)(void* space, ShapeList* out, const void* point, void* filter);
+static fn_point_query   g_origQuery;
 
 static void*  g_houseScene;
 static void*  g_cats[MAX_CATS];
@@ -571,6 +586,53 @@ static void hook_one_layer(void* cam, int layer)
     put_back(&undo);
 }
 
+/* ================= picking ================= */
+
+/* 1 if this shape belongs to the cat that is painted in front */
+static int is_front_cat_shape(const void* shape)
+{
+    uint8_t* entity = (uint8_t*)rd_ptr(shape, OFF_COMPONENT_CONTEXT);
+    void** comps = (void**)rd_ptr(entity, OFF_ENTITY_COMPONENTS);
+    uint32_t n, i;
+    if (!entity || !mem_ok(entity + OFF_ENTITY_COMPONENT_COUNT, 4)) return 0;
+    n = *(uint32_t*)(entity + OFF_ENTITY_COMPONENT_COUNT);
+    if (n == 0 || n > 256 || !mem_ok(comps, n * sizeof(void*))) return 0;
+    for (i = 0; i < n; ++i)
+        if (comps[i] && rd_ptr(comps[i], 0) == (void*)(g_base + DATAOFF_HOUSE_CAT_VTABLE))
+            return rd_ptr(comps[i], (size_t)g_rndOff) == g_target;
+    return 0;
+}
+
+/* If the front cat is under the mouse, make it the only answer; otherwise leave the list alone. */
+static void keep_front_cat(ShapeList* found)
+{
+    static uint32_t lastCount;
+    static int lastKept = -1, lines;
+    uint32_t i;
+    int kept = 0;
+    if (!g_target || g_rndOff < 0 || !mem_ok(found, sizeof(*found))) return;
+    if (found->count == 0 || found->count > 4096 || !mem_ok(found->items, found->count * sizeof(void*))) return;
+    for (i = 0; i < found->count && !kept; ++i) kept = is_front_cat_shape(found->items[i]);
+    if (g_probe && g_mj.Log && lines < 60 && (kept != lastKept || found->count != lastCount)) {
+        g_mj.Log(MOD_NAME, "Mouse is over %u shapes; front cat %s", found->count, kept ? "is one of them, picking it" : "is not, game picks");
+        lastKept = kept;
+        lastCount = found->count;
+        ++lines;
+    }
+    if (!kept) return;
+    found->items[0] = found->items[i - 1];
+    found->count = 1;
+}
+
+static ShapeList* hook_point_query(void* space, ShapeList* out, const void* point, void* filter)
+{
+    /* read before the call: the game's house mouse handler is the only caller we answer differently */
+    int fromHousePick = (UINT_PTR)RETURN_ADDRESS() == g_base + RVA_HOUSE_PICK_RETURN;
+    ShapeList* result = g_origQuery(space, out, point, filter);
+    if (fromHousePick && g_enabled && g_pickFront) keep_front_cat(result);
+    return result;
+}
+
 /* ================= setup ================= */
 
 static void load_settings(HMODULE self)
@@ -587,6 +649,7 @@ static void load_settings(HMODULE self)
     g_requireCat = GetPrivateProfileIntA("CatToFront", "RequireCatMatch", 1, path) != 0;
     g_hlModes    = (int)GetPrivateProfileIntA("CatToFront", "HighlightModes", 8, path);
     g_maxHl      = (int)GetPrivateProfileIntA("CatToFront", "MaxHighlighted", 2, path);
+    g_pickFront  = GetPrivateProfileIntA("CatToFront", "PickFrontCat", 1, path) != 0;
     g_probe      = GetPrivateProfileIntA("CatToFront", "Probe", 1, path) != 0;
 }
 
@@ -618,7 +681,7 @@ static int bytes_match(UINT_PTR rva, const char* sig, size_t n, const char* what
 static void initialize(HMODULE self)
 {
     void* tramp = NULL;
-    int hooks = 0;
+    int hooks = 0, picking = 0;
 
     if (!MJ_Resolve(&g_mj)) return;
     load_settings(self);
@@ -638,8 +701,14 @@ static void initialize(HMODULE self)
         g_origRender = (fn_cam_render)tramp;
         ++hooks;
     }
-    g_mj.Log(MOD_NAME, MOD_VERSION " loaded: %d of 2 draw hooks installed (sticky %d, require cat %d, highlight modes 0x%x, probe %d).",
-             hooks, g_sticky, g_requireCat, g_hlModes, g_probe);
+    tramp = NULL;
+    if (g_pickFront && bytes_match(RVA_POINT_QUERY, SIG_POINT_QUERY, SIG_POINT_QUERY_N, "PointQuery") &&
+        g_mj.InstallHook(RVA_POINT_QUERY, 0, (void*)hook_point_query, &tramp, 50, MOD_NAME)) {
+        g_origQuery = (fn_point_query)tramp;
+        picking = 1;
+    }
+    g_mj.Log(MOD_NAME, MOD_VERSION " loaded: %d of 2 draw hooks installed, picking hook %s (sticky %d, require cat %d, highlight modes 0x%x, probe %d).",
+             hooks, picking ? "installed" : "off", g_sticky, g_requireCat, g_hlModes, g_probe);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved)

@@ -60,10 +60,21 @@
 #define DATAOFF_HOUSE_CAT_VTABLE       0x00EFD038ULL
 #define OFF_COMPONENT_CONTEXT          0x18U   /* base component's context/entity reference */
 
+/* ---- picking the cat under the mouse (read from the exe, build 25143593) ----
+ * ShapeList* PointQuery(space, ShapeList* out, const double point[2], filter): every shape at a point.
+ * The house's mouse handler (0x1fe940) calls it, picks the shape whose centre is nearest the mouse and
+ * takes the HouseCat of that shape's entity (0xf0570). */
+#define RVA_POINT_QUERY                0x00A02FE0ULL
+#define RVA_HOUSE_PICK_RETURN          0x001FEA1EULL /* where that call returns to */
+#define OFF_ENTITY_COMPONENT_COUNT     0x24U   /* u32 */
+#define OFF_ENTITY_COMPONENTS          0x28U   /* Component** */
+
 /* first bytes of each hooked function on this build (all position independent) */
 #define SIG_CAMERA_RENDER_ONE_LAYER    "\x48\x8B\xC4\x48\x89\x58\x08\x57\x48\x81\xEC\xA0\x00\x00\x00\x83"
 #define SIG_CAMERA_RENDER_ONE_LAYER_N  16
 #define SIG_CAMERA_RENDER              "\x40\x55\x57\x48\x8D\x6C\x24\xF8\x48\x81\xEC\x08"
 #define SIG_CAMERA_RENDER_N            12
+#define SIG_POINT_QUERY                "\x48\x89\x5C\x24\x10\x4C\x89\x4C\x24\x20\x55\x56\x57\x41\x56\x41\x57\x48\x81\xEC"
+#define SIG_POINT_QUERY_N              20
 
 #endif

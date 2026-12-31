@@ -1,6 +1,6 @@
 {
     "name": "Cat To Front",
-    "version": "0.2.1",
-    "description": "Draws the house cat you point at or pick on top of the cats it overlaps, and keeps it there until you pick another. Requires Mewjector (API 3). Game version 1.1.21239 only.",
+    "version": "0.3.0",
+    "description": "Draws the house cat you point at or pick on top of the cats it overlaps, keeps it there until you pick another, and makes it the one you hover and click. Requires Mewjector (API 3). Game version 1.1.21239 only.",
     "author": "local build"
 }
