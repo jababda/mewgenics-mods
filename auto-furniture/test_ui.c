@@ -20,8 +20,16 @@ static unsigned text_writes,child_lookups;
 static int missing_child;
 typedef struct {char name[32];wchar_t text[AF_TEXT_BYTES];} TestField;
 static TestField fields[64];static unsigned field_count;
+/* The progress bar's sprites: the frame, then the segments. Bit 0x20 of byte 8 shows one. */
+static byte bar_sprites[1+AF_BAR][16];
+static unsigned bar_lookups;
 static void* test_child(void* clip,GameString* name) {
     (void)clip;child_lookups++;
+    if(!strncmp(name->data,"bar",3)) {
+        bar_lookups++;
+        int at=!strcmp(name->data,"barframe")?0:1+atoi(name->data+3);
+        assert(at<=AF_BAR);return bar_sprites[at];
+    }
     /* The panel's hover shapes are not text fields, and these checks do not need them. */
     if(missing_child||!strncmp(name->data,"fx",2))return NULL;
     for(unsigned i=0;i<field_count;i++)if(!strcmp(fields[i].name,name->data))return &fields[i];
@@ -82,7 +90,7 @@ static void attach_control(Control* c,byte* memory,byte* transform) {
 static void content_cache(void) {
     byte memory[0x100],row_memory[0x100],transform[0xb0]={0};
     memset(&ui_state,0,sizeof(ui_state));ui_state.focus=-1;ui_state.selected=AF_ALL_STATS;
-    strcpy(ui_state.room,"Attic");strcpy(ui_status,"Ready.");plan_searched=0;
+    strcpy(ui_state.room,"Attic");strcpy(ui_status,"Ready.");plan_searched=0;memset(&plan_view,0,sizeof(plan_view));
     attach_control(&ui_state.panel,memory,transform);
     missing_child=1;ui_panel_content();assert(!ui_state.panel.content_ready);
     missing_child=0;ui_panel_content();assert(ui_state.panel.content_ready&&text_writes==52);
@@ -95,7 +103,8 @@ static void content_cache(void) {
     ui_state.focus=-1;ui_state.selected=0;include_utilities=1;ui_panel_content();
     assert(!strcmp(ui_state.panel.text[2],"12")&&!strcmp(ui_state.panel.text[1],"")&&!strcmp(ui_state.panel.text[26],"X"));
     plan_searched=1;plan_view.has_layout=1;plan_original_stats[0]=2;plan_view.best.stats[0]=5;ui_panel_content();
-    assert(!strcmp(ui_state.panel.text[4],"2.0")&&!strcmp(ui_state.panel.text[5],"5.0")&&!strcmp(ui_state.panel.text[29],"+3.0"));
+    assert(!strcmp(ui_state.panel.text[4],"2")&&!strcmp(ui_state.panel.text[5],"5")&&!strcmp(ui_state.panel.text[29],"+3"));
+    assert(!strcmp(ui_state.panel.text[30],"0"));
     plan_searched=0;ui_panel_content();assert(!strcmp(ui_state.panel.text[5],"-"));
     af_copy(af_strings[AF_CALCULATE],AF_TEXT_BYTES,"Calculate translated");af_text_revision++;
     ui_panel_content();
@@ -173,12 +182,16 @@ static void open_panel(void) {
 /* What preview does once the room is captured. */
 static void start_search(void) {
     static AFLayout start;
+    /* One movable piece, not yet in the room, and every stat raised. */
+    memset(&problem,0,sizeof(problem));memset(&plan_current,0,sizeof(plan_current));
+    problem.count=1;problem.selected=AF_ALL_STATS;
     assert(plan_begin(&start));
     report("Searching...");
 }
 /* What the search reports once it is over. */
 static void end_search(int has_layout,int shortfall) {
     fake_view.running=0;fake_view.has_layout=has_layout;fake_view.shortfall=shortfall;
+    fake_view.best.placement[0]=(AFPlacement){1,2,1,1,1};
 }
 static unsigned char key_down(int key) {
     byte event[0x40]={0};int type=768;
@@ -232,10 +245,10 @@ static void result_survives_cover(void) {
     unsigned logs=search_logs;
     update_house(0);update_house(0);
     assert(!plan_running()&&plan_ready()&&search_logs==logs+1);
-    assert(!strcmp(ui_status,"Calculation complete."));
+    assert(!strcmp(ui_status,"Best layout found: %1."));
     house.scene[0x4b0]=0;update_house(0);
     assert(ui_available(1,19)&&plan_view.best.stats[4]==82);
-    assert(!wcscmp(shown("new4"),L"82.0")&&!wcscmp(shown("status"),L"Calculation complete."));
+    assert(!wcscmp(shown("new4"),L"82"));
 }
 static void leaving_abandons(void) {
     open_panel();start_search();
@@ -282,6 +295,103 @@ static void search_endings(void) {
     static AFLayout start;assert(!plan_begin(&start)&&!plan_searched&&!plan_running());
     fake_refused=0;
 }
+static int shows(const char* name,const wchar_t* text) {
+    if(!wcscmp(shown(name),text))return 1;
+    printf("%s shows \"%ls\", not \"%ls\"\n",name,shown(name),text);return 0;
+}
+/* A frame with these totals in the search's view. */
+static void found_so_far(double appeal,int total,int shortfall) {
+    fake_view.has_layout=1;fake_view.best.stats[4]=appeal;fake_view.total=total;fake_view.shortfall=shortfall;
+    update_house(0);
+}
+static void status_texts(void) {
+    open_panel();assert(shows("calculate",L"Calculate"));
+    start_search();problem.selected=1u<<4;update_house(0);
+    assert(shows("status",L"Searching...")&&shows("calculate",L"Stop"));
+    assert(shows("old4",L"-")&&shows("new4",L"-")&&shows("delta4",L"")&&shows("change",L""));
+    found_so_far(82,82,0);
+    assert(shows("status",L"Searching... Best so far: Appeal 82."));
+    assert(shows("old4",L"0")&&shows("new4",L"82")&&shows("delta4",L"+82")&&shows("change",L"Change:"));
+    assert(!ui_available(1,19));
+    /* The bar moving is not a text change. */
+    unsigned writes=text_writes;
+    for(int i=0;i<600;i++){fake_view.progress=i;update_house(0);}
+    assert(text_writes==writes);
+    found_so_far(83,83,0);
+    assert(shows("status",L"Searching... Best so far: Appeal 83.")&&text_writes==writes+3); /* status, new, delta */
+    found_so_far(83,83,2);
+    assert(shows("status",L"Searching..."));
+    end_search(1,0);update_house(0);
+    assert(shows("status",L"Best layout found: Appeal 83.")&&shows("calculate",L"Calculate")&&ui_available(1,19));
+    writes=text_writes;
+    for(int i=0;i<600;i++)update_house(0);
+    assert(text_writes==writes);
+    /* The name follows a change of language. */
+    af_copy(af_strings[AF_APPEAL],AF_TEXT_BYTES,"Reiz");af_text_revision++;update_house(0);
+    assert(shows("status",L"Best layout found: Reiz 83."));
+    memset(af_strings,0,sizeof(af_strings));af_text_revision++;
+    /* A result dropped without a new message leaves no placeholder behind. */
+    plan_drop();update_house(0);assert(shows("status",L"Ready.")&&shows("new4",L"-"));
+
+    /* Which stats the value names: the raised ones, else the lowered ones, as they are. */
+    static const struct {unsigned selected,lower;int total;const wchar_t* text;} goals[]={
+        {1u<<3,0,7,L"Best layout found: Mutation 7."},
+        {AF_ALL_STATS,0,82,L"Best layout found: Total 82."},
+        {1u<<4|1u<<0,1u<<0,82,L"Best layout found: Appeal 82."},
+        {1u<<0,1u<<0,3,L"Best layout found: Comfort -3."},
+        {1u<<0|1u<<1,1u<<0|1u<<1,-4,L"Best layout found: Total 4."}};
+    for(unsigned i=0;i<sizeof(goals)/sizeof(*goals);i++) {
+        open_panel();start_search();problem.selected=goals[i].selected;problem.lower=goals[i].lower;
+        fake_view.total=goals[i].total;end_search(1,0);update_house(0);
+        assert(shows("status",goals[i].text));
+    }
+
+    /* The other ways a search ends, in order of precedence. */
+    static const struct {int has_layout,failed,same,shortfall;const wchar_t* text;} ends[]={
+        {0,1,0,0,L"Search could not start."},
+        {0,0,0,0,L"No layout found within your limits. Change a limit or unpin furniture."},
+        {1,1,1,3,L"The search ran into a problem. The best layout so far is kept."},
+        {1,0,1,3,L"No better layout found. Your current layout stays."},
+        {1,0,0,3,L"Calculation complete. Some targets are still unmet."}};
+    for(unsigned i=0;i<sizeof(ends)/sizeof(*ends);i++) {
+        open_panel();start_search();end_search(ends[i].has_layout,ends[i].shortfall);
+        fake_view.failed=ends[i].failed;
+        if(ends[i].same)plan_current.placement[0]=fake_view.best.placement[0];
+        update_house(0);
+        assert(shows("status",ends[i].text)&&shows("calculate",L"Calculate"));
+    }
+    /* A piece moved, turned, added or taken away makes a new layout. */
+    const AFPlacement same={1,2,1,1,1},others[]={{2,2,1,1,1},{1,3,1,1,1},{1,2,-1,1,1},{1,2,1,-1,1},{1,2,1,1,0}};
+    for(unsigned i=0;i<=sizeof(others)/sizeof(*others);i++) {
+        open_panel();start_search();end_search(1,0);
+        plan_current.placement[0]=i<sizeof(others)/sizeof(*others)?others[i]:same;
+        update_house(0);
+        assert(!strcmp(ui_status,i<sizeof(others)/sizeof(*others)?
+            "Best layout found: %1.":"No better layout found. Your current layout stays."));
+    }
+    /* Where an unused piece is remembered to be does not matter. */
+    open_panel();start_search();end_search(1,0);
+    plan_current.placement[0]=(AFPlacement){5,5,1,1,0};fake_view.best.placement[0]=(AFPlacement){0};
+    update_house(0);assert(!strcmp(ui_status,"No better layout found. Your current layout stays."));
+}
+static int bar_shown(int at) {return !!(bar_sprites[at][8]&0x20);}
+static void progress_bar(void) {
+    /* The child objects start out visible. */
+    memset(bar_sprites,0xff,sizeof(bar_sprites));bar_lookups=0;
+    open_panel();
+    for(int i=0;i<=AF_BAR;i++)assert(!bar_shown(i));
+    start_search();
+    static const struct {int progress,segments;} at[]={{0,0},{1,1},{500,12},{1000,24}};
+    for(unsigned i=0;i<sizeof(at)/sizeof(*at);i++) {
+        fake_view.progress=at[i].progress;update_house(0);
+        assert(bar_shown(0));
+        for(int s=0;s<AF_BAR;s++)assert(bar_shown(1+s)==(s<at[i].segments));
+    }
+    end_search(1,0);update_house(0);
+    for(int i=0;i<=AF_BAR;i++)assert(!bar_shown(i));
+    for(int i=0;i<600;i++)update_house(0);
+    assert(bar_lookups==1+AF_BAR);
+}
 static void search_tests(void) {
     log_message=test_log;
     search_locks_the_panel();
@@ -291,11 +401,13 @@ static void search_tests(void) {
     leaving_abandons();
     stop_keeps_the_result();
     search_endings();
+    status_texts();
+    progress_bar();
     plan_drop();log_message=NULL;fake_stops=fake_abandons=0;
     memset(&ui_state,0,sizeof(ui_state));ui_state.focus=-1;ui_state.selected=AF_ALL_STATS;
     ui_enabled=0;initialized=0;original_input=NULL;original_update=NULL;
     field_count=0;text_writes=child_lookups=0;memset(af_strings,0,sizeof(af_strings));
-    puts("Search UI checks passed: locked panel, cover, finish while covered, leaving, Stop, endings.");
+    puts("Search UI checks passed: locked panel, cover, finish while covered, leaving, Stop, endings, texts, bar.");
 }
 
 static unsigned char native_hit(void* button) {(void)button;hits++;return 42;}

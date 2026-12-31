@@ -8,8 +8,9 @@ static HitTest original_hit;
 static Update original_furniture_hover;
 static int ui_enabled;
 typedef struct {
-    byte* renderer;uint64_t generation;char text[4+6*AF_STATS][AF_TEXT_BYTES];uint64_t text_written;
+    byte* renderer;uint64_t generation;char text[5+6*AF_STATS][AF_TEXT_BYTES];uint64_t text_written;
     byte* feedback[3][24];int feedback_count,visible,content_ready;
+    byte* bar[1+AF_BAR];int bar_count; /* the panel's progress bar: its frame, then the segments */
 } Control;
 static struct {
     void* owner;void* scene;uint64_t generation;int allowed,modal,action,focus,captured;
@@ -66,7 +67,25 @@ static void control_show(Control* c,const char* symbol,double x,double y,double 
             c->feedback_count++;
         }
     }
+    if(!c->bar_count&&!strcmp(symbol,"AFPanel")) {
+        void* clip=ptr(c->renderer,0x80);
+        for(int i=0;clip&&i<=AF_BAR;i++) {
+            char name[16]="barframe";if(i)snprintf(name,16,"bar%d",i-1);
+            GameString key={{0},strlen(name),15};memcpy(key.data,name,key.size+1);
+            c->bar[i]=FN(byte*(*)(void*,void*),0x99a0e0)(clip,&key);
+            if(!c->bar[i])break;
+            c->bar_count++;
+        }
+    }
     for(int i=0;i<c->feedback_count;i++)for(int state=0;state<3;state++)c->feedback[state][i][8]&=(byte)~0x20;
+}
+/* Shows the bar filled to progress, out of 1000; a negative progress hides all of it. */
+static void control_bar(Control* c,int progress) {
+    if(!control_valid(c))return;
+    for(int i=0;i<c->bar_count;i++) {
+        if(progress>=0&&(!i||progress*AF_BAR>(i-1)*1000))c->bar[i][8]|=0x20;
+        else c->bar[i][8]&=(byte)~0x20;
+    }
 }
 static void control_feedback(Control* c,int index,int state) {
     if(control_valid(c)&&index>=0&&index<c->feedback_count)c->feedback[state][index][8]|=0x20;
@@ -253,17 +272,30 @@ static void ui_action(void* ui) {
     else if(action==5||action==6){ui_invalidate();return_room(ui,action==6?"all":ui_state.room);}
 }
 typedef struct {
-    unsigned selected,lower,language,returned;int focus,ready,utility;
+    unsigned selected,lower,language,returned;int focus,utility,running,found,shortfall,total;
     char minimum[AF_STATS][8],maximum[AF_STATS][8],room[128],status[180];
     double before[AF_STATS],best[AF_STATS];
 } PanelContent;
 static PanelContent panel_content;
+/* What a result is judged by, such as "Appeal 82". It names the raised stats, or with none
+   raised the lowered ones; several are added up as "Total". */
+static void ui_score(char out[AF_TEXT_BYTES]) {
+    static const int names[AF_STATS]={AF_COMFORT,AF_STIMULATION,AF_HEALTH,AF_MUTATION,AF_APPEAL};
+    unsigned raised=problem.selected&~problem.lower,counted=raised?raised:problem.selected;
+    int name=AF_TOTAL;
+    for(int i=0;i<AF_STATS;i++)if(counted==(1u<<i))name=names[i];
+    /* The search counts lowered stats as negative, so that more is always better. */
+    char value[24];snprintf(value,sizeof(value),"%d",raised?plan_view.total:-plan_view.total);
+    af_format(out,AF_TEXT_BYTES,"%1 %2",af_text(name),value);
+}
 static void ui_panel_content(void) {
     PanelContent next={0};next.selected=ui_state.selected;next.lower=ui_state.lower;next.language=af_text_revision;
-    next.returned=ui_return_count;next.focus=ui_state.focus;next.ready=plan_ready();next.utility=include_utilities;
+    next.returned=ui_return_count;next.focus=ui_state.focus;next.utility=include_utilities;
+    next.running=plan_running();next.found=plan_searched&&plan_view.has_layout;
     memcpy(next.minimum,ui_state.minimum,sizeof(next.minimum));memcpy(next.maximum,ui_state.maximum,sizeof(next.maximum));
     memcpy(next.room,ui_state.room,sizeof(next.room));memcpy(next.status,ui_status,sizeof(next.status));
-    if(next.ready) {
+    if(next.found) {
+        next.shortfall=plan_view.shortfall;next.total=plan_view.total;
         memcpy(next.before,plan_original_stats,sizeof(next.before));memcpy(next.best,plan_view.best.stats,sizeof(next.best));
     }
     if(ui_state.panel.content_ready&&!memcmp(&next,&panel_content,sizeof(next)))return;
@@ -272,7 +304,7 @@ static void ui_panel_content(void) {
         static const struct {const char* field;int text;} labels[]={
             {"stat",AF_STAT},{"min",AF_MIN},{"max",AF_MAX},{"before",AF_BEFORE},{"best",AF_BEST},
             {"stat0",AF_COMFORT},{"stat1",AF_STIMULATION},{"stat2",AF_HEALTH},{"stat3",AF_MUTATION},{"stat4",AF_APPEAL},
-            {"utility_label",AF_UTILITY},{"clear",AF_CLEAR},{"calculate",AF_CALCULATE},{"apply",AF_APPLY},
+            {"utility_label",AF_UTILITY},{"clear",AF_CLEAR},{"apply",AF_APPLY},
             {"undo",AF_UNDO},{"pins",AF_PINS},{"return_room",AF_RETURN_ROOM},{"return_all",AF_RETURN_ALL}};
         if(!ui_state.panel.content_ready||panel_content.language!=next.language)
             for(unsigned i=0;i<sizeof(labels)/sizeof(labels[0]);i++)
@@ -280,6 +312,7 @@ static void ui_panel_content(void) {
         char room[AF_TEXT_BYTES],title[AF_TEXT_BYTES];af_room_label(ui_state.room,room);
         af_format(title,sizeof(title),af_text(AF_TITLE),af_text(AF_NAME),room);
         ok&=control_text(&ui_state.panel,0,"title",title);
+        ok&=control_text(&ui_state.panel,4+6*AF_STATS,"calculate",af_text(next.running?AF_STOP:AF_CALCULATE));
     }
     for(int i=0;i<AF_STATS;i++) {
         char key[16],value[40];snprintf(key,16,"check%d",i);
@@ -289,24 +322,34 @@ static void ui_panel_content(void) {
         ok&=control_text(&ui_state.panel,2+i*5,key,value);
         snprintf(key,16,"max%d",i);snprintf(value,40,"%s%s",ui_state.maximum[i],ui_state.focus==i*2+1?"|":"");
         ok&=control_text(&ui_state.panel,3+i*5,key,value);
-        snprintf(key,16,"old%d",i);snprintf(value,40,next.ready?"%.1f":"-",plan_original_stats[i]);
+        /* Stats are whole numbers. */
+        snprintf(key,16,"old%d",i);snprintf(value,40,next.found?"%.0f":"-",next.before[i]);
         ok&=control_text(&ui_state.panel,4+i*5,key,value);
-        snprintf(key,16,"new%d",i);snprintf(value,40,next.ready?"%.1f":"-",next.best[i]);
+        snprintf(key,16,"new%d",i);snprintf(value,40,next.found?"%.0f":"-",next.best[i]);
         ok&=control_text(&ui_state.panel,5+i*5,key,value);
         snprintf(key,16,"delta%d",i);value[0]=0;
-        if(next.ready) {
-            double delta=next.best[i]-plan_original_stats[i];
-            snprintf(value,40,fabs(delta)<0.05?"%.1f":"%+.1f",fabs(delta)<0.05?0.0:delta);
+        if(next.found) {
+            double delta=next.best[i]-next.before[i];
+            snprintf(value,40,delta?"%+.0f":"0",delta);
         }
         ok&=control_text(&ui_state.panel,4+5*AF_STATS+i,key,value);
     }
-    ok&=control_text(&ui_state.panel,3+5*AF_STATS,"change",next.ready?af_text(AF_CHANGE):"");
+    ok&=control_text(&ui_state.panel,3+5*AF_STATS,"change",next.found?af_text(AF_CHANGE):"");
     ok&=control_text(&ui_state.panel,1+5*AF_STATS,"utility",include_utilities?"X":"");
     if(strcmp(ui_state.status_source,ui_status)||ui_state.status_count!=ui_return_count||ui_state.text_revision!=af_text_revision) {
         af_status(ui_state.status_label);af_copy(ui_state.status_source,sizeof(ui_state.status_source),ui_status);
         ui_state.status_count=ui_return_count;ui_state.text_revision=af_text_revision;
     }
-    ok&=control_text(&ui_state.panel,2+5*AF_STATS,"status",ui_state.status_label);
+    const char* status=ui_state.status_label;
+    char score[AF_TEXT_BYTES],valued[AF_TEXT_BYTES];int format=-1;
+    if(next.running&&next.found&&!next.shortfall)format=AF_SEARCH_BEST;
+    else if(!strcmp(ui_status,af_catalog[AF_FOUND].english))
+        /* The result can be dropped without a new message; %1 must not show then. */
+        format=next.found?AF_FOUND:AF_READY;
+    if(format>=0) {
+        ui_score(score);af_format(valued,sizeof(valued),af_text(format),score,NULL);status=valued;
+    }
+    ok&=control_text(&ui_state.panel,2+5*AF_STATS,"status",status);
     panel_content=next;ui_state.panel.content_ready=ok;
 }
 static void ui_pins_content(void) {
@@ -393,10 +436,11 @@ static void ui_update(void* ui) {
     control_show(&ui_state.panel,"AFPanel",x,y,s,42);
     for(int i=0;i<AF_STATS;i++) {
         control_stat(&ui_state.stats[i],i,73,107+i*44,s*0.4);
-        if(plan_ready())control_stat(&ui_state.result_stats[i],i,104+i*94,490,s*0.26);
+        if(plan_searched&&plan_view.has_layout)control_stat(&ui_state.result_stats[i],i,104+i*94,490,s*0.26);
         else control_hide(&ui_state.result_stats[i]);
     }
     ui_panel_content();
+    control_bar(&ui_state.panel,plan_running()?plan_view.progress:-1);
     ui_feedback(&ui_state.panel,1);
 }
 static unsigned char ui_input(void* input,void* event) {
@@ -462,7 +506,7 @@ static unsigned char ui_input(void* input,void* event) {
                 else {ui_state.selected&=~bit;ui_state.lower&=~bit;}
                 ui_sound(ui_state.selected&bit?UI_CHECK:UI_UNCHECK);
                 ui_invalidate();
-                if(lowered)report("Lowering this stat: Min is a hard floor and Max is a target.");
+                if(lowered)report("Lowering this stat to 0 or below. Set Max to go lower.");
                 return 0;
             }
             if(at>=6&&at<16){ui_state.focus=at-6;ui_sound(UI_SELECT);return 0;}

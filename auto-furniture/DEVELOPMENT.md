@@ -5,7 +5,7 @@ Build from the repository root:
 
 ```powershell
 python -B mods/auto-furniture/build.py --exe "<game>/Mewgenics.exe" --zig "<toolchain>/zig.exe"
-python -B mods/auto-furniture/test_probe.py
+python -B mods/auto-furniture/test_probe.py --exe "<game>/Mewgenics.exe"
 python -B mods/auto-furniture/test_launcher.py --exe "<game>/Mewgenics.exe"
 python -B mods/auto-furniture/search/build_search.py --zig "<toolchain>/zig.exe" --test
 python -B mods/auto-furniture/package.py
@@ -66,6 +66,10 @@ Missing keys, empty or oversized text, invalid Unicode, mismatched placeholders
 and unexpected markup retain the built-in English label. CSV edits need a game
 restart. Text files remain editable and are not part of the DLL/SWF pairing hash.
 Normal rooms get localized names; unknown modded room names stay readable.
+
+With `--exe`, `test_probe.py` measures every status text in all ten languages with
+the game's fonts (two 564-pixel lines at size 17), and Calculate and Stop against
+their button. Without it that check is skipped.
 
 The build's native tests cover Unicode conversion and truncation, fallback,
 placeholder formatting, room names, status translation and English diagnostics.

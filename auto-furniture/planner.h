@@ -16,6 +16,7 @@ static int include_utilities;
 static uint64_t pinned_ids[MAX_ITEMS];
 static unsigned pinned_count;
 static double plan_original_stats[AF_STATS];
+static AFLayout plan_current; /* the room as captured, before the search left anything out */
 static int plan_running(void) {return plan_view.running;}
 /* There is a result that can be applied. */
 static int plan_ready(void) {return plan_searched&&!plan_view.running&&plan_view.has_layout;}
@@ -32,6 +33,15 @@ static int plan_begin(const AFLayout* start) {
     plan_searched=1;plan_view.running=1;
     return 1;
 }
+/* The best layout places exactly what the room has now. */
+static int plan_unchanged(void) {
+    for(int i=0;i<problem.count;i++) {
+        AFPlacement a=plan_current.placement[i],b=plan_view.best.placement[i];
+        /* An unused piece's position means nothing. */
+        if(a.used!=b.used||(a.used&&(a.x!=b.x||a.y!=b.y||a.sx!=b.sx||a.sy!=b.sy)))return 0;
+    }
+    return 1;
+}
 static void plan_finished(void) {
     if(log_message) {
         const double* base_stats=plan_original_stats;
@@ -44,8 +54,12 @@ static void plan_finished(void) {
         } else log_message("AutoFurniture","Search ended%s: base %.1f %.1f %.1f %.1f %.1f; no layout within the limits",
             note,base_stats[0],base_stats[1],base_stats[2],base_stats[3],base_stats[4]);
     }
-    if(!plan_view.has_layout)report("No layout found within your limits. Change a limit or unpin furniture.");
-    else report(plan_view.shortfall?"Calculation complete. Some targets are still unmet.":"Calculation complete.");
+    if(!plan_view.has_layout)report(plan_view.failed?"Search could not start.":
+        "No layout found within your limits. Change a limit or unpin furniture.");
+    else if(plan_view.failed)report("The search ran into a problem. The best layout so far is kept.");
+    else if(plan_unchanged())report("No better layout found. Your current layout stays.");
+    /* The panel puts the stat and its value in place of %1. */
+    else report(plan_view.shortfall?"Calculation complete. Some targets are still unmet.":"Best layout found: %1.");
 }
 /* Takes a fresh view of the search and reports its end once. Never waits. */
 static void plan_poll(void) {
@@ -193,6 +207,7 @@ static void preview(void* ui,const char* room_name,unsigned selected,unsigned lo
     if(log_message)log_message("AutoFurniture","PREVIEW BASE: %.1f %.1f %.1f %.1f %.1f; %d available, %u fixed, grid %dx%d",
         initial.stats[0],initial.stats[1],initial.stats[2],initial.stats[3],initial.stats[4],problem.count,fixed,problem.width,problem.height);
     memcpy(plan_original_stats,initial.stats,sizeof(plan_original_stats));
+    plan_current=initial;
     af_drop_inverted(&problem,&initial,grid);
     report(plan_begin(&initial)?"Searching...":"Search could not start.");
 }

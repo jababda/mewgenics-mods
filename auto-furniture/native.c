@@ -282,13 +282,17 @@ __declspec(dllexport) int AutoFurnitureProbeSelfTest(void) {
     if(strcmp(ui_status,"Returned 2 items to inventory."))result|=8192;
     report("UNDO PASS: verified.");report("UNDO SETTLED: verified.");
     if(strcmp(ui_status,"Previous layout restored."))result|=8192;
-    /* The end of a search: nothing allowed, targets unmet, all met. */
-    for(int i=0;i<3;i++) {
+    /* The end of a search: nothing allowed, targets unmet, all met, nothing better. */
+    static const char* const endings[]={"No layout found within your limits. Change a limit or unpin furniture.",
+        "Calculation complete. Some targets are still unmet.","Best layout found: %1.",
+        "No better layout found. Your current layout stays."};
+    problem.count=1;
+    for(int i=0;i<4;i++) {
         plan_view.has_layout=i>0;plan_view.shortfall=i==1;
+        /* The room holds no piece, so a layout that places one is new. */
+        plan_view.best.placement[0].used=i<3;
         plan_finished();
-        const char* expected=i==0?"No layout found within your limits. Change a limit or unpin furniture.":
-            i==1?"Calculation complete. Some targets are still unmet.":"Calculation complete.";
-        if(strcmp(ui_status,expected))result|=16384;
+        if(strcmp(ui_status,endings[i]))result|=16384;
     }
     memset(&plan_view,0,sizeof(plan_view));
     /* The real search, linked into this DLL: one piece in an empty room. Only this self test

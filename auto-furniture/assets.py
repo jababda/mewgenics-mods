@@ -15,6 +15,7 @@ PIN_HITS = [(558,0,42,48),(18,436,55,36),(85,436,55,36),(450,436,132,36)]
 # Native catparts.swf Rare/Quest item tints, sampled at gray 177 and blended 35% over paper.
 CALCULATE_FILL = (224,219,177,255)
 APPLY_FILL = (187,212,170,255)
+BAR_SEGMENTS = 24  # the search's progress bar, under the status text
 
 
 class Bits:
@@ -134,6 +135,12 @@ def build():
     parts += [m.box(18,522,564,1,(54,50,42,90))]
     for label,x,name in [('Return room',18,'return_room'),('Return all rooms',306,'return_all')]:
         parts += m.paper(x,546,276,38)+[(m.field(x+4,551,268,30,22,label,align=2),name)]
+    # The bar's frame and segments are named, so that the mod can show and hide each one.
+    frame = [m.box(x,y,w,h,ink) for x,y,w,h in [(17,508,564,1),(17,516,564,1),(17,509,1,7),(580,509,1,7)]]
+    parts.append((m.sprite('barframe',frame,export=False),'barframe'))
+    for i in range(BAR_SEGMENTS):
+        segment = m.box(18+i*23.5,509,21.5,7,CALCULATE_FILL)
+        parts.append((m.sprite(f'bar{i}',[segment],export=False),f'bar{i}'))
     m.sprite('AFPanel',m.feedback(parts,PANEL_HITS))
     parts=m.paper(0,0,600,490)+[(m.field(18,10,530,36,27,'Pinned furniture'),'title'),m.field(565,10,30,36,26,'X')]
     for label,x,w in [('',18,55),('',85,55),('Done',450,132)]:
@@ -152,7 +159,7 @@ def build():
     (root/'swflist.gon.append').write_text('game [ auto_furniture.swf ]\n',encoding='ascii')
     localization.build(root.parents[1])
     # Rendering, hover, and input share the same bounds.
-    layout='typedef struct {double x,y,w,h;} UIBox;\n'
+    layout=f'#define AF_BAR {BAR_SEGMENTS}\ntypedef struct {{double x,y,w,h;}} UIBox;\n'
     for name,boxes in [('panel_boxes',PANEL_HITS),('pin_boxes',PIN_HITS)]:
         layout+='static const UIBox '+name+'[]={'+','.join('{'+','.join(map(str,b))+'}' for b in boxes)+'};\n'
     (root.parents[1]/'ui-layout.h').write_text(layout,encoding='ascii')
