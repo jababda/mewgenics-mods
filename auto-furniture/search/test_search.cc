@@ -466,7 +466,7 @@ void stop_during_search() {
 void add_large_shapes(Problem& problem, int kinds) {
     for (int i = 0; i < kinds; i++) {
         add_piece(problem, {}, APPEAL, i + 1);
-        AFShape& shape = problem.rules.shape[i];
+        AFShape& shape = problem.rules.shape[problem.rules.count - 1];
         for (int cell = 0; cell < 576; cell++)
             shape.cells[cell] = {static_cast<unsigned char>(cell % 24), static_cast<unsigned char>(cell / 24), 1};
         shape.count = shape.solid = 576;
@@ -495,6 +495,55 @@ void stop_during_large_shapes() {
     // Well inside the 250 ms a player would notice, to leave room for slower machines.
     CHECK(stop_latency(*problem, 20, best, progress) < std::chrono::milliseconds(50));
     CHECK(best && best->empty());
+}
+
+// Runs quick_search without a stop and returns how long the whole call took.
+std::chrono::milliseconds search_time(const Problem& problem, SearchResult& result, std::atomic<int>& progress) {
+    using Clock = std::chrono::steady_clock;
+    std::atomic<bool> stop{false};
+    const Clock::time_point begin = Clock::now();
+    result = quick_search(problem, stop, [](const Layout&, Score) {}, progress);
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin);
+}
+
+// Listing that outlasts the search time ends with it, as no round would run after it anyway.
+void time_up_during_listing() {
+    auto problem = room(64, 64, bit(APPEAL), 0);
+    add_large_shapes(*problem, 100);
+    place(*problem, 0, 0, 0);
+    problem->max_rounds = 0;
+    problem->seconds = 0.2;
+    SearchResult result;
+    std::atomic<int> progress{0};
+    const auto took = search_time(*problem, result, progress);
+    std::printf("  0.2 s search of a slow listing: returned after %d ms\n", static_cast<int>(took.count()));
+    // Far above the 0.2 s, so that a busy machine passes; the whole listing takes far longer.
+    CHECK(took < std::chrono::milliseconds(1000));
+    CHECK(!result.failed && progress == 1000);
+    CHECK(result.best && result.best->size() == 1 && (*result.best)[0].index == 0);
+}
+
+// Utility shapes that fail only at their last square, all different, make the pass after the
+// search as slow as it gets. It has its own time limit, as Stop does not skip it.
+void utility_pass_is_limited() {
+    auto problem = room(64, 64, bit(APPEAL), 0);
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 0);
+    problem->rules.shape[0].utility = 1;
+    add_large_shapes(*problem, AF_ITEMS - 1);
+    for (int i = 1; i < AF_ITEMS; i++) {
+        AFShape& shape = problem->rules.shape[i];
+        shape.utility = 1;
+        shape.stats[APPEAL] = 0;
+        shape.cells[575].value = 3;  // needs a surface, which the room never has
+        // The pass tries equal shapes once, so give each its own order of squares.
+        std::swap(shape.cells[i % 575], shape.cells[(i % 575 + 1 + i / 575) % 575]);
+    }
+    std::optional<Layout> best;
+    std::atomic<int> progress{0};
+    // Far above the limit of 0.25 s, so that a busy machine passes.
+    CHECK(stop_latency(*problem, 0, best, progress) < std::chrono::milliseconds(1500));
+    // What was added before the time ran out is kept.
+    CHECK(best && best->size() == 1 && (*best)[0].index == 0);
 }
 
 // The bar has to move while a large room is still being listed.
@@ -835,6 +884,8 @@ int main(int argc, char** argv) {
     TEST(stop_during_search),
     TEST(listing_stops_within_a_shape),
     TEST(stop_during_large_shapes),
+    TEST(time_up_during_listing),
+    TEST(utility_pass_is_limited),
     TEST(progress_during_listing),
     TEST(found_throwing_is_reported),
     TEST(workers_failing_is_reported),

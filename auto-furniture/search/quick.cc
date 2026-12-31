@@ -33,6 +33,10 @@ constexpr double PENALTY = 20;
 // How often a round's refill refuses to push a lowered stat above its aim (see refill).
 constexpr double STRICT = 0.9;
 
+// The longest the pass adding utility pieces may take. It runs even after a stop, so that a
+// stopped search still offers them.
+constexpr std::chrono::milliseconds UTILITY_TIME{250};
+
 // The best layout of all threads.
 class Best {
   public:
@@ -188,10 +192,12 @@ bool harmless(const AFProblem& rules, const double stats[AF_STATS], const AFShap
 }
 
 // The first position, bottom row first, where the piece fits among what is already there.
-std::optional<Placed> free_spot(const AFProblem& rules, const unsigned char* grid, int index) {
+// Gives up, finding nothing, once the deadline passes.
+std::optional<Placed> free_spot(const AFProblem& rules, const unsigned char* grid, int index,
+                                Clock::time_point deadline) {
     const AFShape& shape = rules.shape[index];
     // Shape offsets are 0 to 23, so these bounds cover both directions.
-    for (int y = -23; y < rules.height; y++)
+    for (int y = -23; y < rules.height && Clock::now() < deadline; y++)
         for (int x = -23; x < rules.width + 23; x++)
             for (int sx : {1, -1}) {
                 if (!af_fits(&rules, grid, &shape, {x, y, sx, 1, 1})) continue;
@@ -209,6 +215,7 @@ std::optional<Placed> free_spot(const AFProblem& rules, const unsigned char* gri
 // Food boxes and the like often change no stat, so the search has little reason to place
 // them. This puts unused ones into free space. It only adds; nothing moves or is removed.
 void add_utilities(const AFProblem& rules, Layout& layout) {
+    const Clock::time_point deadline = Clock::now() + UTILITY_TIME;
     std::vector<unsigned char> grid(rules.grid, rules.grid + rules.width * rules.height);
     std::vector<bool> used(rules.count);
     double stats[AF_STATS];
@@ -223,12 +230,14 @@ void add_utilities(const AFProblem& rules, Layout& layout) {
         progress = false;
         std::set<std::vector<unsigned char>> no_room;  // shapes that did not fit, to try once
         for (int i = 0; i < rules.count; i++) {
+            // What has been added so far is a valid layout.
+            if (Clock::now() >= deadline) return;
             const AFShape& shape = rules.shape[i];
             if (used[i] || !shape.utility || !harmless(rules, stats, shape)) continue;
             const auto* bytes = reinterpret_cast<const unsigned char*>(shape.cells);
             std::vector<unsigned char> key(bytes, bytes + shape.count * sizeof(AFCell));
             if (no_room.count(key)) continue;
-            const std::optional<Placed> spot = free_spot(rules, grid.data(), i);
+            const std::optional<Placed> spot = free_spot(rules, grid.data(), i, deadline);
             if (!spot) {
                 no_room.insert(std::move(key));
                 continue;
@@ -391,12 +400,14 @@ void search(const Problem& problem, const std::atomic<bool>& stop, std::atomic<i
         if (allowed(rules, stats)) best.offer(layout, score(rules, stats));
     }
     // Listing a large room takes a while, so progress moves here too. It stops short of
-    // 1000, which would say the search is over.
+    // 1000, which would say the search is over. No round runs once the time is up, so the
+    // listing ends then too.
     const Placements list = list_placements(rules, [&] {
-        raise(progress, static_cast<int>(std::min(999.0, 1000 * used_since(begin, problem.seconds))));
-        return !stop;
+        const double used = used_since(begin, problem.seconds);
+        raise(progress, static_cast<int>(std::min(999.0, 1000 * used)));
+        return !stop && used < 1;
     });
-    if (list.all.empty() || stop) return;
+    if (list.all.empty() || stop || !(used_since(begin, problem.seconds) < 1)) return;
     const std::vector<int> start = to_numbers(rules, list, current);
 #ifdef _WIN32
     // Windows gives a new thread normal priority, not its creator's. The mod searches below

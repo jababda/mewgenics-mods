@@ -1,4 +1,4 @@
-/* Game-thread lookups only. The solver and diagnostic logs keep English text. */
+/* Game-thread lookups only. The search and diagnostic logs keep English text. */
 #include "translations.h"
 static char af_strings[AF_TEXT_COUNT][AF_TEXT_BYTES];
 static unsigned af_text_revision;

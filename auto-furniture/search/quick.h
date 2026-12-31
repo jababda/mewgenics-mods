@@ -12,9 +12,9 @@ struct SearchResult {
 };
 
 // Searches from problem.current for problem.seconds on problem.threads threads, then adds
-// unused utility pieces to free space. Setting stop ends the search early; the utility pieces
-// are still added. Returns the best allowed layout in placing order, or nothing if no layout
-// within the hard limits was found (an empty Layout means "place nothing").
+// unused utility pieces to free space for at most 0.25 s. Setting stop ends the search early; the
+// utility pieces are still added. Returns the best allowed layout in placing order, or nothing
+// if no layout within the hard limits was found (an empty Layout means "place nothing").
 // found is called for each strict improvement, from one thread at a time.
 // Its threads run at the priority of the thread that calls it.
 // Never throws. If anything is thrown inside, by found as well, failed is set and best is the
@@ -23,5 +23,5 @@ struct SearchResult {
 // stays below that if stopped. While the search runs only the threads doing the work write
 // it, so it stops moving if they do.
 SearchResult quick_search(const Problem& problem, const std::atomic<bool>& stop,
-                                   const std::function<void(const Layout&, Score)>& found,
-                                   std::atomic<int>& progress);
+                          const std::function<void(const Layout&, Score)>& found,
+                          std::atomic<int>& progress);
