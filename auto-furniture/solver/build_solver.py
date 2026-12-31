@@ -16,8 +16,9 @@ SOURCE = Path(__file__).resolve().parent
 BUILD = SOURCE.parent / "build"
 OUT = BUILD / "solver"
 
-PACKAGE = "or-tools_x64_VisualStudio2022_cpp_v9.15.6755"
-URL = f"https://github.com/google/or-tools/releases/download/v9.15/{PACKAGE}.zip"
+VERSION = "9.15"
+PACKAGE = f"or-tools_x64_VisualStudio2022_cpp_v{VERSION}.6755"
+URL = f"https://github.com/google/or-tools/releases/download/v{VERSION}/{PACKAGE}.zip"
 SHA256 = "43429c741641c8b495ee77e44ea00f0f4524519495fd2edaf929003aa2b2ea30"
 
 # /external:W0 keeps warnings-as-errors for our own code only.
@@ -30,10 +31,17 @@ ORTOOLS_DLLS = ["ortools", "libprotobuf", "re2", "highs", "libscip", "abseil_dll
 RUNTIME_DLLS = ["msvcp140", "vcruntime140", "vcruntime140_1"]
 
 
+def wanted(name):
+    """Whether the build needs this file, named from below the archive's top folder."""
+    return (name.startswith(("include/", "lib/", "share/doc/", "share/licenses/")) or
+            (name.startswith("bin/") and name.endswith(".dll")))
+
+
 def ortools():
     """Return the unpacked OR-Tools folder, downloading and checking the package if needed."""
     folder = BUILD / "ortools"
-    unpacked = folder / PACKAGE
+    # Short on purpose: Windows stops at 260 characters and the headers nest deeply.
+    unpacked = folder / VERSION
     if unpacked.is_dir():
         return unpacked
     archive = folder / f"{PACKAGE}.zip"
@@ -48,12 +56,16 @@ def ortools():
     if digest != SHA256:
         sys.exit(f"{archive} has SHA-256 {digest}, expected {SHA256}. Delete it and run again.")
     # Unpack beside the final name, so an interrupted run is never taken as complete.
-    staging = folder / "unpacking"
+    staging = folder / "new"
     shutil.rmtree(staging, ignore_errors=True)
     with zipfile.ZipFile(archive) as package:
-        package.extractall(staging)
-    (staging / PACKAGE).replace(unpacked)
-    staging.rmdir()
+        for entry in package.infolist():
+            # Dropping the archive's long top folder keeps the paths short.
+            name = entry.filename.removeprefix(f"{PACKAGE}/")
+            if not entry.is_dir() and wanted(name):
+                entry.filename = name
+                package.extract(entry, staging)
+    staging.replace(unpacked)
     return unpacked
 
 

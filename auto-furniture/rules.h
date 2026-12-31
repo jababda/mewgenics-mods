@@ -112,7 +112,7 @@ static int af_within_caps(const AFProblem* p,const double stats[AF_STATS]) {
 /* The exact solver's goal: no limit broken, then least shortfall, then highest total.
    Only selected stats count. Inline, because the mod does not call these yet. */
 static inline int af_allowed(const AFProblem* p,const double stats[AF_STATS]) {
-    for(int i=0;i<AF_STATS;i++)if((p->selected&(1u<<i))&&af_over_limit(p,i,stats[i])>1e-8)return 0;
+    for(int i=0;i<AF_STATS;i++)if((p->selected&(1u<<i))&&af_over_limit(p,i,stats[i])>0)return 0;
     return 1;
 }
 /* Whole points still missing. A lowered stat aims for 0 unless a Max is set. */
@@ -123,7 +123,7 @@ static inline int af_shortfall(const AFProblem* p,const double stats[AF_STATS]) 
         if(af_lowered(p,i))gap=stats[i]-((p->caps&(1u<<i))?p->maximum[i]:0);
         else if(p->targets&(1u<<i))gap=p->minimum[i]-stats[i];
         /* Stats are whole, so a fraction of a target still takes a whole point. */
-        if(gap>1e-8)missing+=(int)ceil(gap-1e-8);
+        if(gap>0)missing+=(int)ceil(gap);
     }
     return missing;
 }

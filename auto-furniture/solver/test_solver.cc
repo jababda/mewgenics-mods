@@ -3,6 +3,8 @@
 #include <cstdlib>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
+#include <streambuf>
 #include <string>
 #include "goal.h"
 #include "problem.h"
@@ -82,6 +84,22 @@ void goal_limits() {
     CHECK(allowed(*p, over));
 }
 
+// A limit or target missed by less than any tolerance is still missed.
+void goal_exact_edges() {
+    auto p = goal(bit(APPEAL) | bit(COMFORT), bit(COMFORT));
+    double stats[AF_STATS] = {0, 0, 0, 0, 5};
+    p->caps = bit(APPEAL);
+    p->maximum[APPEAL] = 4.999999995;
+    CHECK(!allowed(*p, stats));
+    p->caps = 0;
+    p->targets = bit(COMFORT);
+    p->minimum[COMFORT] = 0.000000005;
+    CHECK(!allowed(*p, stats));
+    p->targets = bit(APPEAL);
+    p->minimum[APPEAL] = 6.000000005;
+    CHECK(score(*p, stats).shortfall == 2);
+}
+
 // A 3x2 room with a floor surface, one placed table and one unused cup.
 const char* const TWO_PIECES =
     "AF1\n"
@@ -157,6 +175,27 @@ void read_round_trip() {
     CHECK(rejected(""));
 }
 
+// Stands in for running out of memory partway through a line.
+struct FailingInput : std::streambuf {
+    int_type underflow() override { throw std::length_error("string too long"); }
+};
+
+void read_reports_any_failure() {
+    auto problem = std::make_unique<Problem>();
+    FailingInput buffer;
+    std::istream in(&buffer);
+    // Without this the stream would swallow the exception itself.
+    in.exceptions(std::ios::badbit);
+    std::string error;
+    bool read = true;
+    try {
+        read = read_problem(in, *problem, error);
+    } catch (const std::exception&) {
+        CHECK(!"read_problem let an exception out");
+    }
+    CHECK(!read && !error.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -165,6 +204,8 @@ int main() {
     goal_raised_min_is_target();
     goal_total();
     goal_limits();
+    goal_exact_edges();
     read_round_trip();
+    read_reports_any_failure();
     std::printf("PASS: goals and problem reading\n");
 }

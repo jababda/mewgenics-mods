@@ -156,7 +156,7 @@ bool read_problem(std::istream& in, Problem& problem, std::string& error) {
     std::memset(&problem, 0, sizeof(problem));
     try {
         read_lines(in, problem);
-    } catch (const std::runtime_error& failure) {
+    } catch (const std::exception& failure) {
         error = failure.what();
         return false;
     }
