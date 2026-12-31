@@ -16,6 +16,7 @@ struct SearchResult {
 // are still added. Returns the best allowed layout in placing order, or nothing if no layout
 // within the hard limits was found (an empty Layout means "place nothing").
 // found is called for each strict improvement, from one thread at a time.
+// Its threads run at the priority of the thread that calls it.
 // Never throws. If anything is thrown inside, by found as well, failed is set and best is the
 // best layout found before that.
 // progress (start it at 0) rises with the time used and is 1000 once the search is over; it

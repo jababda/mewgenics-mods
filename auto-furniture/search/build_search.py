@@ -1,4 +1,4 @@
-"""Build the search's test program and the run_problem test tool with Zig.
+"""Build the search's test programs and the run_problem test tool with Zig.
 
 Usage: python -B search/build_search.py --zig <zig> [--test]
 """
@@ -14,7 +14,8 @@ BUILD = SOURCE.parent / "build"
 FLAGS = ["-target", "x86_64-windows-gnu", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
          "-static", "-I", str(SOURCE)]
 SHARED = ["goal.cc", "placements.cc", "problem.cc", "quick.cc"]
-PROGRAMS = ["test_search", "run_problem"]
+# What each program is built from, besides its own file and SHARED.
+PROGRAMS = {"test_search": [], "run_problem": [], "test_api": ["search_api.cc"]}
 
 
 def build(zig, name):
@@ -24,7 +25,7 @@ def build(zig, name):
     if target.is_file() and target.stat().st_mtime > max(path.stat().st_mtime for path in inputs):
         return
     print(f"Building {target.name}", flush=True)
-    subprocess.run([zig, "c++", *FLAGS, *[str(SOURCE / file) for file in [f"{name}.cc", *SHARED]],
+    subprocess.run([zig, "c++", *FLAGS, *[str(SOURCE / file) for file in [f"{name}.cc", *PROGRAMS[name], *SHARED]],
                     "-o", str(target)], check=True)
 
 
@@ -38,7 +39,11 @@ def main():
     for name in PROGRAMS:
         build(args.zig, name)
     if args.test:
-        subprocess.run([str(BUILD / "test_search.exe")], check=True)
+        # The mod includes search_api.h from C.
+        subprocess.run([args.zig, "cc", "-target", "x86_64-windows-gnu", "-Wall", "-Wextra", "-Werror",
+                        "-c", str(SOURCE / "api_from_c.c"), "-o", str(BUILD / "api_from_c.o")], check=True)
+        for name in ["test_search", "test_api"]:
+            subprocess.run([str(BUILD / f"{name}.exe")], check=True)
 
 
 if __name__ == "__main__":

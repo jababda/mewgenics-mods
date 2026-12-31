@@ -13,6 +13,15 @@
 #include <utility>
 #include "placements.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NO_STRICT  // it would otherwise define STRICT, a name used below
+#include <windows.h>
+#endif
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -389,6 +398,11 @@ void search(const Problem& problem, const std::atomic<bool>& stop, std::atomic<i
     });
     if (list.all.empty() || stop) return;
     const std::vector<int> start = to_numbers(rules, list, current);
+#ifdef _WIN32
+    // Windows gives a new thread normal priority, not its creator's. The mod searches below
+    // normal, so the threads it starts here must follow.
+    const int priority = GetThreadPriority(GetCurrentThread());
+#endif
     std::vector<std::thread> threads;
     threads.reserve(problem.threads);
     // Nothing may leave a thread, nor skip the joins. Running out of memory ends that
@@ -396,6 +410,9 @@ void search(const Problem& problem, const std::atomic<bool>& stop, std::atomic<i
     try {
         for (int i = 0; i < problem.threads; i++)
             threads.emplace_back([&, i] {
+#ifdef _WIN32
+                SetThreadPriority(GetCurrentThread(), priority);
+#endif
                 try {
                     Search(rules, list, i + 1).run(start, begin, problem, stop, progress, best);
                 } catch (...) {
