@@ -3,7 +3,8 @@
  *   cc -std=c99 -Itest/fake_windows -Isrc test/test_process.c src/front_logic.c -o /tmp/tp && /tmp/tp
  * It checks: the House scene and its cats are found, cats are linked to their drawings,
  * the outlined cat is drawn last after the game's sort, furniture is ignored, sticky works,
- * and nothing changes outside the House.
+ * and nothing changes outside the House. test_house_layers() repeats this with the layers the real
+ * house uses: grounded cats sorted by height in one layer, the other cats in a layer above it.
  */
 #include <assert.h>
 #include <stdarg.h>
@@ -32,6 +33,12 @@ SIZE_T VirtualQuery(LPCVOID a, MEMORY_BASIC_INFORMATION* m, SIZE_T n)
 {
     int i;
     (void)n;
+    if ((const uint8_t*)a >= (uint8_t*)g_highItems && (const uint8_t*)a < (uint8_t*)g_highItems + sizeof(g_highItems)) {
+        memset(m, 0, sizeof(*m)); /* the mod's own static buffer is readable too */
+        m->BaseAddress = g_highItems; m->RegionSize = sizeof(g_highItems);
+        m->State = MEM_COMMIT; m->Protect = PAGE_READWRITE;
+        return sizeof(*m);
+    }
     for (i = 0; i < g_nblocks; ++i)
         if ((const uint8_t*)a >= g_blocks[i].p && (const uint8_t*)a < g_blocks[i].p + g_blocks[i].n) {
             memset(m, 0, sizeof(*m));
@@ -95,8 +102,138 @@ static void frame(const void* outlined, int viaOneLayer)
 {
     g_now += 16;
     submit_frame(outlined);
-    if (viaOneLayer) { process(cam, 3); process(cam, 0); }
-    else process(cam, -1);
+    if (viaOneLayer) { hook_one_layer(cam, 3); hook_one_layer(cam, 0); }
+    else hook_render(cam);
+}
+
+static void draw_nothing(void* c) { (void)c; }
+static void draw_nothing_layer(void* c, int layer) { (void)c; (void)layer; }
+
+/* ---- the real house layout ---- */
+#define HOUSE_LAYERS 0x30
+#define LAYER(l) (hlayers + (size_t)(l) * LAYER_STRIDE)
+static uint8_t *hcam, *hlayers, *emptyCam;
+static LayerItem* litems[HOUSE_LAYERS];
+static const void* drawn[16];
+static int ndrawn;
+
+/* what the comparator at 0x338f40 does once interpolation is finished: height, then key */
+static int cmp_height(const void* x, const void* y)
+{
+    const LayerItem *a = x, *b = y;
+    double ha = a->position ? AT(a->position, 0x88, double) : 0, hb = b->position ? AT(b->position, 0x88, double) : 0;
+    if (ha != hb) return (ha < hb) - (ha > hb);
+    return cmp_desc(x, y);
+}
+
+/* stands in for the game's Camera::RenderOneLayer: sort, then paint in order */
+static void paint_layer(void* c, int l)
+{
+    uint8_t* layer = LAYER(l);
+    uint32_t n = AT(layer, OFF_LAYER_COUNT, uint32_t), i;
+    LayerItem* it = AT(layer, OFF_LAYER_ITEMS, LayerItem*);
+    if (c != hcam) return;
+    qsort(it, n, sizeof(LayerItem), AT(layer, OFF_LAYER_COMPARATOR, void*) ? cmp_height : cmp_desc);
+    for (i = 0; i < n; ++i) drawn[ndrawn++] = it[i].renderable;
+}
+
+static void submit_to(int l, void* r, void* pos, double key)
+{
+    uint32_t* n = &AT(LAYER(l), OFF_LAYER_COUNT, uint32_t);
+    LayerItem it = { r, pos, key, 0, 0 };
+    litems[l][(*n)++] = it;
+}
+
+static void* pA; static void* pB; static void* pC;
+
+static const void* house_frame(void* outlined)
+{
+    g_now += 16;
+    AT(LAYER(2), OFF_LAYER_COUNT, uint32_t) = 0;
+    AT(LAYER(0x10), OFF_LAYER_COUNT, uint32_t) = 0;
+    AT(LAYER(0x11), OFF_LAYER_COUNT, uint32_t) = 0;
+    if (outlined) submit_to(2, outlined, NULL, 0);
+    submit_to(0x10, rA, pA, 0); submit_to(0x10, rB, pB, 0); /* grounded: A higher up (behind) B */
+    submit_to(0x11, rC, pC, 0);                             /* C is in the layer above */
+    ndrawn = 0;
+    hook_one_layer(emptyCam, 0); /* a small camera without cats draws first, as in the real log */
+    hook_one_layer(hcam, 2);
+    hook_one_layer(hcam, 0x10);
+    hook_one_layer(hcam, 0x11);
+    hook_one_layer(emptyCam, 0);
+    return drawn[ndrawn - 1];
+}
+
+/* the frame's items must be back as the game submitted them */
+static void check_restored(void)
+{
+    uint32_t i;
+    assert(AT(LAYER(0x10), OFF_LAYER_COUNT, uint32_t) == 2 && AT(LAYER(0x11), OFF_LAYER_COUNT, uint32_t) == 1);
+    for (i = 0; i < 2; ++i) assert(litems[0x10][i].position == (litems[0x10][i].renderable == rA ? pA : pB));
+    assert(AT(LAYER(0x11), OFF_LAYER_ITEMS, void*) == litems[0x11]);
+    assert(litems[0x11][0].renderable == rC && litems[0x11][0].position == pC);
+}
+
+static void test_house_layers(void)
+{
+    uint8_t *q = fake_alloc(0x100), *q2 = fake_alloc(0x100), *l2 = fake_alloc(LAYER_STRIDE), *fn = fake_alloc(0x40);
+    int l, i;
+
+    hcam = fake_alloc(0x200); emptyCam = fake_alloc(0x200); hlayers = fake_alloc(HOUSE_LAYERS * LAYER_STRIDE);
+    AT(hcam, OFF_CAM_QUEUE, void*) = q;
+    AT(q, OFF_RQ_LAYERS, void*) = hlayers; AT(q, OFF_RQ_LAYERS_END, void*) = hlayers + HOUSE_LAYERS * LAYER_STRIDE;
+    AT(emptyCam, OFF_CAM_QUEUE, void*) = q2;
+    AT(q2, OFF_RQ_LAYERS, void*) = l2; AT(q2, OFF_RQ_LAYERS_END, void*) = l2 + LAYER_STRIDE;
+    for (i = 0; i < 3; ++i) {
+        static const int used[3] = { 2, 0x10, 0x11 };
+        l = used[i];
+        litems[l] = fake_alloc(4 * sizeof(LayerItem));
+        AT(LAYER(l), OFF_LAYER_ITEMS, void*) = litems[l];
+        AT(LAYER(l), OFF_LAYER_CAPACITY, uint32_t) = 4;
+        AT(LAYER(l), OFF_LAYER_SORTED, uint8_t) = l != 2;
+    }
+    AT(LAYER(2), OFF_LAYER_MODE, int32_t) = 3;
+    AT(fn, 0, void*) = base + DATAOFF_HOUSE_HEIGHT_SORT_VTABLE;
+    AT(LAYER(0x10), OFF_LAYER_COMPARATOR, void*) = fn;
+    pA = fake_alloc(0x100); pB = fake_alloc(0x100); pC = fake_alloc(0x100);
+    AT(pA, 0x40, double) = AT(pA, 0x88, double) = 50.0;
+    AT(pB, 0x40, double) = AT(pB, 0x88, double) = -80.0;
+    AT(catA, 0x60, void*) = rA; AT(catB, 0x60, void*) = rB; AT(catC, 0x60, void*) = rC;
+
+    g_origOneLayer = paint_layer;
+    g_requireCat = 1; g_target = NULL; g_rndOff = g_posOff = -1; g_ownedCount = 0;
+    g_now += 1000;
+
+    /* nothing outlined: C's layer is on top, and B is over A */
+    assert(house_frame(NULL) == rC && drawn[0] == rA && drawn[1] == rB);
+    check_restored();
+
+    /* A outlined: over B in its own layer, and over C from the layer above */
+    assert(house_frame(rA) == rA);
+    assert(drawn[1] == rB && drawn[2] == rA); /* drawn[0] is the outline mask */
+    check_restored();
+
+    /* it stays there for seconds: the camera without cats must not break the cat links */
+    for (i = 0; i < 200; ++i) { assert(house_frame(NULL) == rA); check_restored(); assert(g_ownedCount == 3); }
+
+    /* C is already in the upper layer: drawn once, on top */
+    assert(house_frame(rC) == rC && ndrawn == 4); /* outline mask + 3 cats */
+    check_restored();
+
+    /* the upper layer's array is full: A still covers C, and the array is not overrun */
+    AT(LAYER(0x11), OFF_LAYER_CAPACITY, uint32_t) = 1;
+    g_now += 300;
+    litems[0x11][1].renderable = rF; /* what lies past the end must survive */
+    assert(house_frame(rA) == rA && drawn[2] == rA);
+    check_restored();
+    assert(litems[0x11][1].renderable == rF && AT(LAYER(0x11), OFF_LAYER_CAPACITY, uint32_t) == 1);
+    AT(LAYER(0x11), OFF_LAYER_CAPACITY, uint32_t) = 4;
+
+    /* a comparator we do not know: that layer is left alone */
+    AT(fn, 0, void*) = base + 0x1234;
+    house_frame(rA);
+    assert(drawn[1] == rA && drawn[2] == rB);
+    check_restored();
 }
 
 int main(void)
@@ -155,6 +292,8 @@ int main(void)
     g_mj.Log = (MJ_fn_Log)fake_log;
     g_base = (UINT_PTR)base;
     assert(build_matches());
+    g_origRender = draw_nothing;
+    g_origOneLayer = draw_nothing_layer;
 
     /* nothing outlined: normal order, nearest cat C on top */
     frame(NULL, 0);
@@ -203,6 +342,8 @@ int main(void)
     g_requireCat = 0;
     frame(rA, 0);
     assert(drawn_on_top() == rA);
+
+    test_house_layers();
 
     printf("all process tests passed (%d log lines)\n", g_logLines);
     return 0;

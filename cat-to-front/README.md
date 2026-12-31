@@ -1,4 +1,4 @@
-# Cat To Front (Mewgenics DLL mod, v0.1.0, untested in game)
+# Cat To Front (Mewgenics DLL mod, v0.2.1)
 
 When cats pile up in a house room, the cat you point at or pick is drawn on top of the others,
 and it stays on top after the mouse moves away until you pick another cat.
@@ -9,7 +9,7 @@ move the cat in the room.
 ## Install (Vortex)
 
 1. Needs Mewjector (API 3) and, for DLLs inside mod folders, the Mewjector Bridge Vortex add-on.
-2. Drag `CatToFront-0.1.0.zip` into Vortex's Mods page, enable it, deploy.
+2. Drag `CatToFront-0.2.1.zip` into Vortex's Mods page, enable it, deploy.
 3. Start the game, go to the house, hover or click a cat that sits behind others.
 4. Look in `<game folder>\mod_logs\chainloader.log` for `[CatToFront]` lines.
 
@@ -23,21 +23,28 @@ Only Mewgenics 1.1.21239 is supported. On any other build the mod logs
   the smallest key is painted last, on top.
 - The house highlight outline is drawn by putting the highlighted cat's drawing into a flat
   "mask" layer (draw mode 3) too. The mod reads that layer to know which cat is highlighted.
-- The mod hooks `Camera::render` and `Camera::RenderOneLayer` and, just before the sort, gives the
-  highlighted cat's item a key one step nearer than every other item in that layer.
+- House cats are in two layers. Most are in layer 0x10, which sorts by the cat's height in the room
+  (its Position y) and uses the key only for ties. The rest are in layer 0x11, painted afterwards.
+- The mod hooks `Camera::render` and `Camera::RenderOneLayer`. Just before the sort it gives the
+  highlighted cat's item the nearest key and, in layer 0x10, points it at a private copy of the
+  cat's Position with an extreme y. If layer 0x11 has cats, that layer is drawn from the
+  mod's copy of its items with the highlighted cat added last.
+  All of this is undone right after the draw.
 - To tell cats from furniture, it finds the `HouseCat` objects in the House scene (as Quick
   Cleanup does) and learns which pointer inside a HouseCat leads to its drawing.
-- It reads game memory only through checked reads and writes nothing but that one sort key,
-  which the game rebuilds every frame.
+- It reads game memory only through checked reads and writes only to the render layer's item list,
+  which the game rebuilds every frame. The cat itself is never changed.
 
 ## What still needs checking in the real game
 
-The render facts come from research on fights (same engine, same build). The house side is
-inferred, so v0.1.0 writes a probe log. The lines that matter:
+The house layers come from a 0.1.0 game log and from reading the game's code. Drawing in front was
+confirmed in the game with 0.2.0. The log lines that matter:
 
 - `loaded: 2 of 2 draw hooks installed`: hooks are in.
 - `Cat link: N cats ... renderer offset 0x.. ... N cats linked`: it can tell which drawing is a cat.
   If it says `0 cats linked`, set `RequireCatMatch=0` in `cat_to_front.ini` to test anyway.
+- `Front cat 0x... was painted 212 of 212 in layer 0x10`: the two numbers must be equal, in layer
+  0x10 and in 0x11.
 - `Probe n: ...` followed by one line per layer: shows which layer holds the cats (`cats` > 0),
   whether it is sorted, its mode, and whether any layer has `highlighted` > 0.
 - `Front cat is now 0x...`: the mod picked a cat. If this never appears while hovering cats,
@@ -71,7 +78,7 @@ x64 prompt (DLL only).
 - `test/test_logic.c`: the sort-key logic.
 - `test/test_process.c`: the real hook code run against a fake game laid out with the same offsets
   (house found, cats linked, outlined cat drawn last, furniture ignored, sticky, no effect outside
-  the house, hands off a layer with a custom sort).
+  the house, hands off a layer with an unknown custom sort, and the real house's two cat layers).
 
 ## Shared code
 

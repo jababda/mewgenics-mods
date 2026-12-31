@@ -8,9 +8,12 @@
  *    drawn, so the item with the smallest key is painted last, on top.
  *  - The highlight outline is drawn by submitting the same renderable into a flat "mask" layer
  *    (draw mode 3) as well. So the highlighted cat is the renderable we find in a mode-3 layer.
- *  - Hooking Camera::render and Camera::RenderOneLayer lets us change that one item's key just
- *    before the sort. Nothing is written anywhere else, and keys are rebuilt every frame, so
- *    turning the mod off leaves nothing behind.
+ *  - The layer that holds most house cats sorts by the cat's height (Position y) instead and uses the
+ *    key only for ties. There the item is pointed at a private copy of its Position with an extreme y.
+ *  - Other cats sit in a second layer that is painted later. When the front cat is not in it, that
+ *    one draw uses our copy of the layer's items with the front cat added, so it covers them too.
+ *  - Hooking Camera::render and Camera::RenderOneLayer lets us do this just before the sort and undo
+ *    it right after the draw. The cat itself never changes.
  *
  * Every game read goes through mem_ok() (VirtualQuery), so a wrong guess about memory logs and
  * does nothing instead of crashing. See README.md for the probe log and settings.
@@ -25,7 +28,7 @@
 #include "front_logic.h"
 
 #define MOD_NAME        "CatToFront"
-#define MOD_VERSION     "0.1.0"
+#define MOD_VERSION     "0.2.1"
 #define MAX_CATS        512
 #define MAX_HL          16
 #define MAX_OWNED       512
@@ -62,6 +65,11 @@ static int    g_ownNoteDone;
 
 static const void* g_target;
 static const void* g_loggedTarget;
+
+/* stand-in Position for the front cat while a height-sorted layer is drawn */
+static uint64_t g_frontPos[POSITION_BYTES / 8];
+/* stand-in item array for the upper cat layer: its items plus the front cat */
+static LayerItem g_highItems[MAX_ITEMS_LAYER + 1];
 
 static DWORD  g_lastProbe;
 static int    g_probeDumps;
@@ -278,7 +286,7 @@ static int should_capture(const void* q, DWORD now)
 /* Find which drawn things belong to house cats: look for a pointer to the renderable (or to its
  * position) inside each HouseCat, learn the offset most cats agree on, and fall back to a shared
  * context pointer. */
-static void learn_ownership(const QueueView* v)
+static void learn_ownership(const QueueView* v, DWORD now)
 {
     static const void* rnds[MAX_ITEMS_LAYER];
     static const void* poss[MAX_ITEMS_LAYER];
@@ -303,6 +311,10 @@ static void learn_ownership(const QueueView* v)
             ++nItems;
         }
     }
+    /* A camera that draws no sorted layer says nothing about the cats: keep what we know and let the
+     * next camera try. */
+    if (nItems == 0) return;
+    g_lastOwnScan = now;
     for (k = 0; k < (uint32_t)nItems; ++k) if (poss[k] && hs_get(poss[k]) < 0) hs_put(poss[k], 0x40000000 | (int)k);
 
     for (c = 0; c < g_catCount; ++c) {
@@ -395,7 +407,98 @@ static void probe_dump(const QueueView* v, void* cam, int onlyLayer, DWORD now)
 
 /* ================= per draw call ================= */
 
-static void process(void* cam, int onlyLayer)
+/* What bring_forward() changed, so that put_back() can undo it after the draw. */
+typedef struct {
+    const void* target;     /* NULL = nothing to undo */
+    void*       position;   /* the target's real Position */
+    uint8_t*    low;        /* layer whose item points at g_frontPos, or NULL */
+    uint8_t*    high;       /* layer that draws from g_highItems, or NULL */
+    LayerItem*  highItems;  /* that layer's own array, count and capacity */
+    uint32_t    highCount, highCapacity;
+} Undo;
+
+/* 1 if this layer uses the house's height comparator, 0 if it sorts by key, -1 if unknown */
+static int sorts_by_height(uint8_t* layer)
+{
+    void* cmp = rd_ptr(layer, OFF_LAYER_COMPARATOR);
+    if (!cmp) return 0;
+    return rd_ptr(cmp, 0) == (void*)(g_base + DATAOFF_HOUSE_HEIGHT_SORT_VTABLE) ? 1 : -1;
+}
+
+/* Make the target the last thing painted in this layer. */
+static void bring_forward(uint8_t* layer, Undo* undo)
+{
+    uint32_t n, k;
+    int32_t mode = *(int32_t*)(layer + OFF_LAYER_MODE);
+    LayerItem* it;
+    int byHeight = sorts_by_height(layer), idx;
+
+    if (!*(layer + OFF_LAYER_SORTED) || byHeight < 0) return;
+    it = layer_items(layer, &n);
+    if (!it || !ctf_bring_to_front(it, n, mode, g_target) || !byHeight) return;
+
+    idx = ctf_find(it, n, g_target);
+    if (undo->low || !mem_ok(it[idx].position, POSITION_BYTES)) return;
+    undo->position = it[idx].position;
+    memcpy(g_frontPos, undo->position, POSITION_BYTES);
+    /* larger y is sorted first; mode 0 paints in that order, mode 1 in reverse */
+    *(double*)((uint8_t*)g_frontPos + OFF_POSITION_Y) = mode == 0 ? -1e9 : 1e9;
+    *(double*)((uint8_t*)g_frontPos + OFF_POSITION_PREV_Y) = mode == 0 ? -1e9 : 1e9;
+    for (k = 0; k < n; ++k) if (it[k].renderable == g_target) it[k].position = g_frontPos;
+    undo->low = layer;
+}
+
+/* The target is in the lower cat layer: also paint it last in the upper one, if that has cats. */
+static void add_to_high_layer(const QueueView* v, Undo* undo)
+{
+    uint8_t *low = layer_at(v, HOUSE_LAYER_CATS_LOW), *high = layer_at(v, HOUSE_LAYER_CATS_HIGH);
+    uint32_t nLow, nHigh;
+    LayerItem *lowItems = layer_items(low, &nLow), *highItems = layer_items(high, &nHigh);
+    int idx = ctf_find(lowItems, nLow, g_target);
+
+    if (idx < 0 || !highItems || ctf_find(highItems, nHigh, g_target) >= 0) return;
+    if (!*(high + OFF_LAYER_SORTED) || sorts_by_height(high) != 0) return;
+    undo->high = high;
+    undo->highItems = highItems;
+    undo->highCount = nHigh;
+    undo->highCapacity = *(uint32_t*)(high + OFF_LAYER_CAPACITY);
+    memcpy(g_highItems, highItems, (size_t)nHigh * sizeof(*highItems));
+    g_highItems[nHigh] = lowItems[idx];
+    *(LayerItem**)(high + OFF_LAYER_ITEMS) = g_highItems;
+    *(uint32_t*)(high + OFF_LAYER_COUNT) = nHigh + 1;
+    *(uint32_t*)(high + OFF_LAYER_CAPACITY) = MAX_ITEMS_LAYER + 1;
+}
+
+static void put_back(const Undo* undo)
+{
+    uint32_t n, k;
+    LayerItem* it;
+    if (undo->low && (it = layer_items(undo->low, &n)) != NULL)
+        for (k = 0; k < n; ++k) if (it[k].position == g_frontPos) it[k].position = undo->position;
+    if (undo->high) {
+        *(LayerItem**)(undo->high + OFF_LAYER_ITEMS) = undo->highItems;
+        *(uint32_t*)(undo->high + OFF_LAYER_COUNT) = undo->highCount;
+        *(uint32_t*)(undo->high + OFF_LAYER_CAPACITY) = undo->highCapacity;
+    }
+}
+
+/* After the draw the items are still in painting order: note whether the front cat really came last. */
+static void log_result(uint8_t* layer, uint32_t li)
+{
+    static const void* logged[2];
+    const void** seen = &logged[li == HOUSE_LAYER_CATS_HIGH];
+    uint32_t n;
+    LayerItem* it;
+    int idx;
+    if (!g_probe || !g_mj.Log || *seen == g_target) return;
+    it = layer_items(layer, &n);
+    idx = ctf_find(it, n, g_target);
+    if (idx < 0) return;
+    *seen = g_target;
+    g_mj.Log(MOD_NAME, "Front cat %p was painted %d of %u in layer 0x%x", g_target, idx + 1, n, li);
+}
+
+static void process(void* cam, int onlyLayer, Undo* undo)
 {
     DWORD now = GetTickCount();
     QueueView v;
@@ -422,10 +525,7 @@ static void process(void* cam, int onlyLayer)
     }
 
     /* 2. which drawn things are cats (twice a second) */
-    if (now - g_lastOwnScan >= 500 || g_lastOwnScan == 0) {
-        g_lastOwnScan = now;
-        learn_ownership(&v);
-    }
+    if (now - g_lastOwnScan >= 500 || g_lastOwnScan == 0) learn_ownership(&v, now);
 
     /* 3. pick the cat */
     {
@@ -442,29 +542,33 @@ static void process(void* cam, int onlyLayer)
     probe_dump(&v, cam, onlyLayer, now);
     if (!g_target) return;
 
-    /* 4. give it the front-most key in every sorted layer this call draws */
-    for (li = 0; li < v.n; ++li) {
-        uint8_t* layer;
-        uint32_t n;
-        LayerItem* it;
-        if (onlyLayer >= 0 && (uint32_t)onlyLayer != li) continue;
-        layer = layer_at(&v, li);
-        if (!*(layer + OFF_LAYER_SORTED) || rd_ptr(layer, OFF_LAYER_COMPARATOR)) continue;
-        it = layer_items(layer, &n);
-        if (it) ctf_bring_to_front(it, n, *(int32_t*)(layer + OFF_LAYER_MODE), g_target);
-    }
+    /* 4. paint it last in every sorted layer this call draws */
+    undo->target = g_target;
+    if (v.n > HOUSE_LAYER_CATS_HIGH && (onlyLayer < 0 || onlyLayer == (int)HOUSE_LAYER_CATS_HIGH))
+        add_to_high_layer(&v, undo);
+    for (li = 0; li < v.n; ++li)
+        if (onlyLayer < 0 || (uint32_t)onlyLayer == li) bring_forward(layer_at(&v, li), undo);
 }
 
 static void hook_render(void* cam)
 {
-    if (g_enabled) process(cam, -1);
+    Undo undo = { NULL, NULL, NULL, NULL, NULL, 0, 0 };
+    if (g_enabled) process(cam, -1, &undo);
     g_origRender(cam);
+    if (undo.target) put_back(&undo);
 }
 
 static void hook_one_layer(void* cam, int layer)
 {
-    if (g_enabled) process(cam, layer);
+    Undo undo = { NULL, NULL, NULL, NULL, NULL, 0, 0 };
+    QueueView v;
+    if (g_enabled) process(cam, layer, &undo);
     g_origOneLayer(cam, layer);
+    if (!undo.target) return;
+    if ((layer == (int)HOUSE_LAYER_CATS_LOW || layer == (int)HOUSE_LAYER_CATS_HIGH) &&
+        queue_view(cam, &v) && (uint32_t)layer < v.n)
+        log_result(layer_at(&v, (uint32_t)layer), (uint32_t)layer);
+    put_back(&undo);
 }
 
 /* ================= setup ================= */

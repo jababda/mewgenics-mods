@@ -27,6 +27,7 @@
 #define OFF_RQ_LAYERS                  0x38U   /* Layer* begin */
 #define OFF_RQ_LAYERS_END              0x40U   /* Layer* end */
 #define LAYER_STRIDE                   0xe8U   /* bytes per Layer */
+#define OFF_LAYER_CAPACITY             0x08U   /* u32 allocated items */
 #define OFF_LAYER_COUNT                0x0cU   /* u32 item count */
 #define OFF_LAYER_ITEMS                0x10U   /* LayerItem* */
 #define OFF_LAYER_SORTED               0x20U   /* u8: Layer_Draw sorts the items before drawing */
@@ -38,6 +39,17 @@
 #define OFF_ITEM_POSITION              0x08U
 #define OFF_ITEM_KEY                   0x10U
 #define LAYER_ITEM_SIZE                0x20U
+
+/* ---- house cat layers (read from the exe, build 25143593) ----
+ * HouseCat's update (0x1fba36) puts a cat in one of two layers. LOW is drawn first, so every cat in
+ * HIGH covers every cat in LOW. HouseTest::init (0x332fcf) gives LOW a custom comparator (0x338f40):
+ * larger Position y first, interpolated between +0x40 and +0x88; the item key only breaks ties. */
+#define HOUSE_LAYER_CATS_LOW           0x10U
+#define HOUSE_LAYER_CATS_HIGH          0x11U
+#define DATAOFF_HOUSE_HEIGHT_SORT_VTABLE 0x00F106C0ULL /* vtable of that comparator's std::function */
+#define OFF_POSITION_PREV_Y            0x40U   /* double: y at the previous step */
+#define OFF_POSITION_Y                 0x88U   /* double: y now */
+#define POSITION_BYTES                 0x100U  /* covers every field the draw code reads */
 
 /* ---- scenes and cats (Quick Cleanup's offsets, same build) ---- */
 #define DATAOFF_MEWDIRECTOR_SINGLETON  0x013DAC30ULL
