@@ -27,9 +27,10 @@ def main():
         "AutoFurniture/README.md": (ROOT / "README.md").read_bytes(),
         "AutoFurniture/LICENSE": (ROOT / "LICENSE").read_bytes(),
         "AutoFurniture/THIRD_PARTY_NOTICES.md": (ROOT / "THIRD_PARTY_NOTICES.md").read_bytes(),
+        "AutoFurniture/THIRD_PARTY_LICENSES.txt": (ROOT / "THIRD_PARTY_LICENSES.txt").read_bytes(),
         "AutoFurniture/description.json": json_bytes({
             "title": "Auto Furniture (low-stat fork)", "author": "anitosq (fork)", "version": VERSION,
-            "description": "Arrange rooms using furniture you own, raising or lowering stats, with optional targets, pins and Undo. Requires Mewjector API 3.",
+            "description": "Arrange rooms using furniture you own, raising or lowering stats, with optional targets, pins and Undo. Calculate searches for about 5 seconds. Requires Mewjector API 3.",
         }),
         "AutoFurniture/build-info.json": json_bytes({
             "version": VERSION, "source_commit": commit, "game_sha256": EXPECTED, "steam_build_id": 25143593,
@@ -63,10 +64,10 @@ def main():
         assert z.testzip() is None and set(z.namelist()) == set(files)
         assert all(z.read(name) == data for name, data in files.items())
     mapping = ET.fromstring(files["fomod/ModuleConfig.xml"]).find("requiredInstallFiles")
-    assert len(mapping) == 10
+    assert len(mapping) == 11
     assert {entry.attrib["source"].replace("\\", "/") for entry in mapping} == {
         name for name in files if name.startswith("AutoFurniture/")}
-    assert len({entry.attrib["destination"] for entry in mapping}) == 10
+    assert len({entry.attrib["destination"] for entry in mapping}) == 11
     digest = lambda data: hashlib.sha256(data).hexdigest()
     manifest = {"version": VERSION, "source_commit": commit, "sha256": digest(archive.read_bytes()),
                 "files": {name: digest(data) for name, data in sorted(files.items())}}

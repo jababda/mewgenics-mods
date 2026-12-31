@@ -1,18 +1,22 @@
 # Building Auto Furniture
 
 Requires Python 3, Zig 0.15.2, Windows x64 and the supported Mewgenics executable.
-Build from the repository root:
+Run from the repository root:
 
 ```powershell
-python -B mods/auto-furniture/build.py --exe "<game>/Mewgenics.exe" --zig "<toolchain>/zig.exe"
-python -B mods/auto-furniture/test_probe.py --exe "<game>/Mewgenics.exe"
-python -B mods/auto-furniture/test_launcher.py --exe "<game>/Mewgenics.exe"
-python -B mods/auto-furniture/search/build_search.py --zig "<toolchain>/zig.exe" --test
-python -B mods/auto-furniture/package.py
+python -B auto-furniture/build.py --exe "<game folder>/Mewgenics.exe" --zig "<zig>"
+python -B auto-furniture/search/build_search.py --zig "<zig>" --test
+python -B auto-furniture/test_probe.py --exe "<game folder>/Mewgenics.exe"
+python -B auto-furniture/test_launcher.py --exe "<game folder>/Mewgenics.exe"
+python -B auto-furniture/test_catalogue.py --game "<game folder>"
+python -B auto-furniture/package.py
 ```
 
-The build also runs `test_ui.c` with assertions enabled, checking idle read
-counts, modal input blocking and retained control lifetime guards.
+`<zig>` is the path to `zig.exe`. The build compiles the mod as C and the search
+as C++, links them with `zig c++`, fails if the DLL needs a library that does not
+come with Windows, and runs the UI checks in `test_ui.c` with assertions enabled:
+idle read counts, modal input blocking, the locked panel during a search, Stop,
+covering and closing, and retained control lifetime guards.
 
 The build rejects executables other than SHA-256
 `4127cd6a792ae528bca6f65a8873dd61789591937d87656c2b586a5e30eb77ea`.
@@ -21,7 +25,9 @@ UI assets. The shared startup guard supports Vortex's sibling DLL and Mewtator's
 nested DLL, including external asset paths.
 
 The packager requires a clean source commit and emits a deterministic allowlisted
-ZIP, checksum and payload manifest. Build and package outputs are ignored.
+ZIP, checksum and payload manifest. `THIRD_PARTY_LICENSES.txt` holds the licence
+texts of the libraries Zig links in; check it again if the compiler or its flags
+change. Build and package outputs are ignored.
 Do not publish the diagnostic DLL or any files under work.
 
 The recovery launcher is built after the DLL, with its exact DLL hash embedded
@@ -33,13 +39,53 @@ CreateProcess call, working directory, literal arguments and existing-process
 detection. No test installs into the real game or reads saves.
 
 `test_probe.py` checks native snapshot safety, UI layout fixtures, input bounds,
-asset pairing and disposable-save helpers. The search tests check scoring,
-placement, bounds, support and the search itself. These are offline checks,
-not proof of in-game rendering or a full manager lifecycle.
+asset pairing and disposable-save helpers. These are offline checks, not proof of
+in-game rendering or a full manager lifecycle.
+
+## The layout search
+
+`search/` holds the search that is compiled into the DLL:
+
+- `quick.cc`: empties a small box of the room, refills it, keeps good results,
+  for 5 seconds. Then adds utility pieces to free space if they harm no stat.
+- `placements.cc`: every position where each piece could go.
+- `goal.cc`: scoring, using the rules in `rules.h`. Meeting targets comes first,
+  then the total of the raised stats.
+- `search_api.h` and `search_api.cc`: the C interface the mod uses. The search
+  runs on its own thread, the game thread never waits for it, and it works on
+  copies of the room data. It uses half the logical processors, at least 1 and at
+  most 12, below normal priority.
+- `problem.cc` (a text form of a room, documented in `problem.h`) and
+  `run_problem.cc` are for tests only.
+
+`build_search.py --test` builds `test_search.exe`, `run_problem.exe` and
+`test_api.exe` in `build/`, checks that `search_api.h` compiles as C, and runs
+`test_search.exe` (rules, goals, search) and `test_api.exe` (start, stop, abandon
+and failures through the C interface). Without `--test` it only builds. Build
+one Zig C++ program at a time.
+
+`test_catalogue.py` has its own copy of the placement rules, written from the
+design and not from `rules.h`. Without `--game` it checks only those rules and
+`test_data/owned.csv`. With `--game` it also reads the installed game's
+furniture, runs `build/run_problem.exe` on full rooms (so run `build_search.py`
+first) and checks every layout and a minimum total for each. It takes about half
+a minute and measures speed, so run nothing heavy beside it.
+
+## Not yet checked in the game
+
+The search and its panel have only been tested outside the game. Still to check:
+
+- The attic goal (four stats lowered, Appeal raised) reaches about 82.
+- The progress bar fills, the new texts fit, and the game stays smooth.
+- Pause during a search and return; the panel redraws with the result.
+- Switch windows during a search and return.
+- Stop, Apply and Undo.
+- Close the panel during a search and calculate again.
+- The DLL loads through Mewjector beside other mods.
+- Changing language with the panel open.
 
 `session.py` supports backed-up, disposable campaign testing. Read its commands
 and safeguards before using it; never replace intentional player progress.
-Gameplay and publication evidence belongs in docs/releases/auto-furniture.
 
 ## Localization
 
@@ -61,7 +107,8 @@ not include the source CSV or diagnostic DLL.
 
 The UI uses the game's selected language and native fonts. It resolves strings
 when entering furniture mode and opening a room panel, not on every frame.
-Opening language settings closes the panel; reopen the room's wand afterward.
+A screen that covers the house hides the panel; texts are read again when it is
+uncovered.
 Missing keys, empty or oversized text, invalid Unicode, mismatched placeholders
 and unexpected markup retain the built-in English label. CSV edits need a game
 restart. Text files remain editable and are not part of the DLL/SWF pairing hash.
@@ -73,19 +120,21 @@ their button. Without it that check is skipped.
 
 The build's native tests cover Unicode conversion and truncation, fallback,
 placeholder formatting, room names, status translation and English diagnostics.
-Eight Python checks cover complete language columns, invalid catalogs, status
+The Python checks cover complete language columns, invalid catalogs, status
 coverage, generated assets and the existing safety guards. The native UI test
-also accepts a generated fixture covering all 730 catalog/language pairs. It
+also accepts a generated fixture covering every catalog/language pair. It
 checks UTF-8/UTF-16 round trips, native status lookup, placeholder substitution,
 returned-item counts and Undo diagnostic-to-player-message mapping. The installed
 Edmundm font metrics were also used to check 144 fully covered labels; the
 Spanish Clear label was shortened after this check. Fallback fonts still need
 in-game checks. Neither offline check establishes visual correctness.
 
-Localization ships in 0.2.0. Do not replace frozen release archives. See the
-0.2.0 publication checkpoint under `docs/releases/auto-furniture` for host status.
+Localization ships since 0.2.0. Do not replace frozen release archives.
 
-### Full-language verification
+The two records below are from earlier versions. Texts added since then, including
+all search messages, are unreviewed drafts that have not been seen in the game.
+
+### Full-language verification (0.2.0)
 
 On 6 October 2026, the owner reported testing the happy path in every supported
 language, with no untranslated, clipped or missing text, then closed the game.
@@ -128,18 +177,3 @@ all save-file hashes matched the pre-test backup. No release was packaged or
 published. The remaining UI text was English in that prototype. It used the
 older example's `zh` header; the full catalog now matches the current game's
 `zh-cn` header in the same column position.
-
-## 0.2.2 performance candidate
-
-Panel/Pins content refreshes only when display inputs change or controls need
-initialization. Native lifetime, position and hover checks continue each frame.
-The UI fixture stubs only the native rendering calls and executes the production
-content functions, including failed-child retries and language changes.
-
-Solver sorting is stable and area divisors are computed once per search. Stop
-callbacks run between merge passes, every 64 rebuild/item checks and every 256
-placement evaluations. The worker reserves up to 100 ms of its 1.2-second budget
-for utility filling when utility candidates exist. This is a cooperative budget,
-not a hard wall-clock guarantee; capture/preparation and Apply/Undo are separate.
-Tests retain cancellation-free helpers for deterministic fixed-iteration checks.
-See the [candidate record](../../docs/releases/auto-furniture/0.2.2-beta.1-candidate.md).
