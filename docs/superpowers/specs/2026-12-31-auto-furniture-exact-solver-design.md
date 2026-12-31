@@ -34,7 +34,7 @@ A room is a side-on grid, stored bottom row first. The game gives each square a 
 | | Approach | For | Against |
 |---|---|---|---|
 | A | **Exact solver (OR-Tools CP-SAT) in a separate program. Chosen by the owner.** | Best results; can prove "best possible"; a solver crash cannot take the game down | Download grows from 0.25 MB to about 21 MB; uses up to half the CPU |
-| B | Better remove-and-refill search inside the mod | Small and quick | 61-64 of 83 on the owner's attic; can never prove a result |
+| B | Better remove-and-refill search inside the mod | Small and quick | 82 of 83 on the owner's attic in 5 s; can never prove a result |
 | C | Exact solver inside the game process | No second program | A crash or memory problem takes the game down |
 
 B's search still has a use. It gives the exact solver a starting layout and gives the panel a result within seconds.
@@ -45,8 +45,8 @@ These come from a throwaway prototype on the owner's 24-thread PC, using 6-9 sol
 
 | Furniture | Room, goal | Quick start (5-6 s) | Result | Upper bound | Time |
 |---|---|---|---|---|---|
-| Owner's | attic, low | 63 | **83, proven** | 83 | 27 s |
-| Owner's | floor, low | 70 | **75, proven** | 75 | 25 s |
+| Owner's | attic, low | 82 | **83, proven** | 83 | 27 s |
+| Owner's | floor, low | 74 | **75, proven** | 75 | 25 s |
 | Every piece x1 | attic, low | 117 | **117, proven** | 117 | 52 s |
 | Every piece x1 | floor, low | 100 | 102 | 104 | 66 s, limit |
 | Every piece x2 | attic, low | 145 | 148 | 153 | 66 s, limit |
@@ -57,6 +57,7 @@ These come from a throwaway prototype on the owner's 24-thread PC, using 6-9 sol
 | Every piece x1 | attic, breed | 129 | 138 | 170 | 66 s, limit |
 | Every piece x2 | floor, breed | 135 | 151 | 174 | 66 s, limit |
 
+- Correction: the owner's quick start figures were first given as 63 and 70, and approach B as 61-64. Those were scores with 20 points taken off per missed target, not Appeal. The figures above are from the finished quick start, checked separately. The owner chose approach A before this correction.
 - Every layout in the table could be placed piece by piece.
 - The first two rows used an earlier, stricter version of the no-loops rule. With the current rule the attic was proven at 83 in 49 s on 7 threads; another run, on 6 threads, had reached 81 when it stopped at 50 s. The current rule has not yet proved the floor room's 75.
 - Very large collections, especially with rares, may not be proven within the time limit. The panel then says "best found".
