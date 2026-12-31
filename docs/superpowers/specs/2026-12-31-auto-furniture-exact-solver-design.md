@@ -1,6 +1,6 @@
 # Auto Furniture: exact solver
 
-Status: waiting for approval. Items marked **(my call)** were chosen by Claude, not the owner.
+Status: approved by the owner on 31 December 2026, who asked that the plan cover what the game does during a search and the loading indicators. Those two sections were added after approval. Items marked **(my call)** were chosen by Claude, not the owner.
 
 ## Why
 
@@ -84,21 +84,53 @@ These come from a throwaway prototype on the owner's 24-thread PC, using 6-9 sol
 
 - The mod starts the solver hidden, at below-normal priority, using half the PC's threads and at least two.
 - Windows is told to end the solver when the game ends, however the game ends (a job object with kill-on-close).
-- The mod never waits for the solver. It checks for new lines each frame without blocking.
+- The game never waits for the solver. A background thread reads its messages.
 - The solver reports at least four times a second: phase, best stats, upper bound. Each better layout is sent complete.
 - The mod checks every received layout with its own rule code before showing it. Apply keeps its existing checks and rollback.
-- The search stops after 2 minutes. If nothing arrives for 10 s, the mod ends the solver and says so **(my call)**.
+- The search stops after 2 minutes. If nothing arrives for 10 s, the mod ends the solver and says so.
 
-### Panel
+### What the game does during a search
 
-    Finding a first layout   0:03
-    Searching 0:18   Appeal 81 so far, 88 at most
-    Done in 0:31   Appeal 83. Best possible.
-    Stopped at 2:00   Appeal 102. Best found; 104 at most.
-    Solver stopped responding. Best layout so far is kept.
-    Solver could not start. Reinstall the mod or check your antivirus.
+The old search took 1.2 s, so the mod could cancel it whenever anything changed. A search of up to 2 minutes needs a rule for each case. All of this section is **(my call)**.
 
-While searching, Calculate becomes **Stop and use best**. Apply is available after the search ends or is stopped. Closing the panel ends the search, as now. New text goes through `translations.csv` in all ten languages.
+| What happens | What the mod does |
+|---|---|
+| Game keeps running normally | Nothing waits on the solver. Messages are read, and layouts checked, on a background thread |
+| Player clicks or types in the room | Already blocked by the open panel. During a search the panel itself accepts only Stop and close (X or Esc), so a stray click cannot lose the search |
+| Pause menu or another screen covers the panel | The panel hides, the search continues, and the panel returns with current progress. Today this cancels the search |
+| Player switches windows or minimises the game | The search continues. If the game stops updating the panel, the result waits for the player |
+| Player closes the panel, leaves furniture mode or changes scene | The search ends at once |
+| Player leaves the house, so the panel gets no updates | The search ends after 10 s without a panel update while the game is the active window |
+| Furniture changes anyway, such as by controller or a cat | Checked once a second. The search ends with "Furniture changed. Calculate again." |
+| Game closes or crashes | Windows ends the solver with it |
+| PC sleeps | Sleep does not count towards the 2 minutes or the 10 s limits |
+| Memory runs short | The solver may use 4 GB or half the free memory, whichever is less. If it runs out, the best layout so far is kept |
+
+Measured peak memory was 0.7 GB with the owner's furniture and about 2.7 GB with the full catalogue.
+
+It is not known whether Mewgenics keeps updating while minimised or paused. The rules above work either way, and the in-game test checks both.
+
+### Panel and loading indicators
+
+    Finding a first layout... 0:03
+    Searching 0:18. Best so far: Appeal 81. At most 88 is possible.
+    [      ####                              ]        [ Stop ]
+
+    Done in 0:31. Appeal 83 is the best possible.
+    Stopped at 2:00. Best found: Appeal 102. At most 104 is possible.
+    Your current layout is already the best possible.
+    The solver stopped responding. The best layout so far is kept.
+    The solver closed early. The best layout so far is kept.
+    The solver could not start. Reinstall the mod or check your antivirus.
+
+- **Clock:** counts up every second.
+- **Moving bar:** a block that moves only when the solver reports in, so movement proves the solver is alive. It does not show percent done, because that cannot be known.
+- **Waiting:** after 2 s of silence the bar stops and the text says "Waiting for the solver...". After 10 s the mod ends the solver.
+- **Best found column:** updates as better layouts arrive.
+- **Calculate** becomes **Stop** during a search. Apply, Undo, Pins, Clear and Return are greyed out until it ends.
+- With several raised stats the text says "Total" instead of a stat name.
+
+New text goes through `translations.csv` in all ten languages.
 
 ### Removed
 
@@ -114,8 +146,8 @@ The solver, nine OR-Tools libraries and their licence notices are added to the p
 2. **Owner's furniture.** The repo gets a list of piece names, rarity and counts, with no save data. The attic must reach 83 and the floor room 75 within 2 minutes.
 3. **Small rooms by brute force.** Tiny random rooms are solved by trying everything; the solver must agree. This includes a floating-loop case and a chain of hanging pieces.
 4. **Goals.** Min, Max, lowered-only, unreachable targets, pins, and a current layout that is already the best.
-5. **Failures.** Kill the solver, freeze it, send garbage, press Stop, close the panel, end the game process. The host must carry on and no solver may be left running.
-6. **In the game.** The owner runs the attic goal once and checks the panel text, smoothness, Apply and Undo.
+5. **Failures.** Kill the solver, freeze it, send garbage, press Stop, close the panel, stop panel updates, use up its memory, end the game process. The host must carry on and no solver may be left running.
+6. **In the game.** The owner runs the attic goal once and checks the indicators, smoothness, pausing, switching windows, Apply and Undo.
 
 Tests 3-5 run on every build. Tests 1 and 2 take minutes and run before a release.
 
