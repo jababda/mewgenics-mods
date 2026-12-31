@@ -90,7 +90,6 @@ void read_lines(std::istream& in, Problem& problem) {
         Line line(in, "limits");
         problem.threads = line.whole(1, 256);
         problem.seconds = line.number(0.001, 86400);
-        problem.quick_seconds = line.number(0, 86400);
         line.done();
     }
     {

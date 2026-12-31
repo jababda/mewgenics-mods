@@ -1,6 +1,11 @@
 // How good a room's stats are for the player's goal.
 #pragma once
+// rules.h still holds the mod's old search, whose unused functions clang would report.
+// This is the only place the search includes it from.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include "../rules.h"
+#pragma GCC diagnostic pop
 
 struct Score {
     int shortfall, total;

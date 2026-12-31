@@ -1,4 +1,4 @@
-// The rules live in rules.h so the mod scores layouts exactly as the solver does.
+// The rules live in rules.h so the mod scores layouts exactly as the search does.
 #include "goal.h"
 
 bool Score::better(const Score& other) const {

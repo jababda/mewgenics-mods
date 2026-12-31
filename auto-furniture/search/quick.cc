@@ -6,8 +6,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <mutex>
 #include <random>
+#include <set>
 #include <thread>
 #include <utility>
 #include "placements.h"
@@ -165,6 +167,70 @@ std::vector<int> to_numbers(const AFProblem& rules, const Placements& list, cons
     return numbers;
 }
 
+// Whether a utility piece can be added without working against any stat: raised and
+// unselected stats must not fall, lowered ones must not rise, and no hard limit is crossed.
+bool harmless(const AFProblem& rules, const double stats[AF_STATS], const AFShape& shape) {
+    for (int j = 0; j < AF_STATS; j++) {
+        if ((af_lowered(&rules, j) ? -shape.stats[j] : shape.stats[j]) < 0) return false;
+        if ((rules.selected & (1u << j)) && af_over_limit(&rules, j, stats[j] + shape.stats[j]) > 0) return false;
+    }
+    return true;
+}
+
+// The first position, bottom row first, where the piece fits among what is already there.
+std::optional<Placed> free_spot(const AFProblem& rules, const unsigned char* grid, int index) {
+    const AFShape& shape = rules.shape[index];
+    // Shape offsets are 0 to 23, so these bounds cover both directions.
+    for (int y = -23; y < rules.height; y++)
+        for (int x = -23; x < rules.width + 23; x++)
+            for (int sx : {1, -1}) {
+                if (!af_fits(&rules, grid, &shape, {x, y, sx, 1, 1})) continue;
+                // af_fits lets an overlay cover a solid square, which the search never does.
+                bool covers = false;
+                for (int i = 0; i < shape.count; i++) {
+                    const AFCell& cell = shape.cells[i];
+                    covers |= cell.value == 5 && grid[(y + cell.y) * rules.width + x + cell.x * sx] == 1;
+                }
+                if (!covers) return Placed{index, x, y, sx};
+            }
+    return std::nullopt;
+}
+
+// Food boxes and the like often change no stat, so the search has little reason to place
+// them. This puts unused ones into free space. It only adds; nothing moves or is removed.
+void add_utilities(const AFProblem& rules, Layout& layout) {
+    std::vector<unsigned char> grid(rules.grid, rules.grid + rules.width * rules.height);
+    std::vector<bool> used(rules.count);
+    double stats[AF_STATS];
+    sum_stats(rules, layout, stats);
+    auto stamp = [&](const Placed& placed) {
+        used[placed.index] = true;
+        af_stamp(&rules, grid.data(), &rules.shape[placed.index], {placed.x, placed.y, placed.sx, 1, 1});
+    };
+    for (const Placed& placed : layout) stamp(placed);
+    // Another pass after any addition: a piece may need one added later to stand on.
+    for (bool progress = true; progress;) {
+        progress = false;
+        std::set<std::vector<unsigned char>> no_room;  // shapes that did not fit, to try once
+        for (int i = 0; i < rules.count; i++) {
+            const AFShape& shape = rules.shape[i];
+            if (used[i] || !shape.utility || !harmless(rules, stats, shape)) continue;
+            const auto* bytes = reinterpret_cast<const unsigned char*>(shape.cells);
+            std::vector<unsigned char> key(bytes, bytes + shape.count * sizeof(AFCell));
+            if (no_room.count(key)) continue;
+            const std::optional<Placed> spot = free_spot(rules, grid.data(), i);
+            if (!spot) {
+                no_room.insert(std::move(key));
+                continue;
+            }
+            stamp(*spot);
+            layout.push_back(*spot);
+            for (int j = 0; j < AF_STATS; j++) stats[j] += shape.stats[j];
+            progress = true;
+        }
+    }
+}
+
 struct Value {
     Score score;
     bool allowed;
@@ -179,22 +245,32 @@ Value evaluate(const AFProblem& rules, const double stats[AF_STATS]) {
     return {result, allowed(rules, stats), result.total - PENALTY * (result.shortfall + broken)};
 }
 
+// Threads run at slightly different paces; the progress shown must never go back.
+void raise(std::atomic<int>& progress, int value) {
+    int seen = progress;
+    while (seen < value && !progress.compare_exchange_weak(seen, value)) {}
+}
+
 class Search {
   public:
     Search(const AFProblem& rules, const Placements& list, int seed)
         : rules_(rules), list_(list), board_(rules, list), random_(seed) {}
 
-    void run(std::vector<int> current, Clock::time_point begin, double seconds,
-             const std::atomic<bool>& stop, Best& best) {
+    void run(std::vector<int> current, Clock::time_point begin, const Problem& problem,
+             const std::atomic<bool>& stop, std::atomic<int>& progress, Best& best) {
         board_.clear();
         for (int number : current) board_.try_put(number);
         double current_walk = evaluate(rules_, board_.stats).walk;
         std::optional<Score> mine;  // saves taking the lock for what cannot be a new best
-        while (!stop) {
-            const double done = std::chrono::duration<double>(Clock::now() - begin).count() / seconds;
-            if (!(done < 1)) break;
+        for (int round = 0; !stop; round++) {
+            const double elapsed = std::chrono::duration<double>(Clock::now() - begin).count() / problem.seconds;
+            if (!(elapsed < 1) || (problem.max_rounds && round >= problem.max_rounds)) break;
+            raise(progress, static_cast<int>(1000 * elapsed));
+            // With a round limit, annealing follows the rounds so that results do not
+            // depend on how fast the machine is.
+            const double done = problem.max_rounds ? static_cast<double>(round) / problem.max_rounds : elapsed;
             rebuild_outside_box(current);
-            refill();
+            refill(stop);
             const Value value = evaluate(rules_, board_.stats);
             // Worse results are accepted less and less often as time runs out.
             const double temperature = 2.0 * (1 - done) + 0.05;
@@ -207,6 +283,7 @@ class Search {
                 best.offer(to_layout(list_, board_.chosen), value.score);
             }
         }
+        if (!stop) raise(progress, 1000);
     }
 
   private:
@@ -245,7 +322,8 @@ class Search {
         }
     }
 
-    void refill() {
+    // A stop leaves the refill unfinished; what is placed so far is still a valid layout.
+    void refill(const std::atomic<bool>& stop) {
         double weights[AF_STATS];
         draw_weights(weights);
         const double noise = 0.2 + 1.5 * unit();
@@ -256,7 +334,7 @@ class Search {
         for (int j = 0; j < AF_STATS; j++)
             if (af_lowered(&rules_, j) && unit() < STRICT) strict |= 1u << j;
         order_.clear();
-        for (size_t kind = 0; kind < list_.kinds.size(); kind++) {
+        for (size_t kind = 0; kind < list_.kinds.size() && !stop; kind++) {
             if (!list_.kinds[kind].count || board_.full(static_cast<int>(kind))) continue;
             const AFShape& shape = rules_.shape[list_.kinds[kind].pieces[0]];
             double value = 0;
@@ -270,6 +348,7 @@ class Search {
         // The second pass places what needed furniture that came later in the first.
         for (int pass = 0; pass < 2; pass++)
             for (const auto& [value, number] : order_) {
+                if (stop) return;
                 const Kind& kind = list_.kinds[number];
                 const int start = below(kind.count);
                 for (int i = 0; i < kind.count && !board_.full(number) && !board_.unwanted(number, strict); i++)
@@ -287,7 +366,8 @@ class Search {
 }  // namespace
 
 std::optional<Layout> quick_search(const Problem& problem, const std::atomic<bool>& stop,
-                                   const std::function<void(const Layout&, Score)>& found) {
+                                   const std::function<void(const Layout&, Score)>& found,
+                                   std::atomic<int>& progress) {
     const Clock::time_point begin = Clock::now();
     const AFProblem& rules = problem.rules;
     Best best(found);
@@ -299,15 +379,36 @@ std::optional<Layout> quick_search(const Problem& problem, const std::atomic<boo
         sum_stats(rules, layout, stats);
         if (allowed(rules, stats)) best.offer(layout, score(rules, stats));
     }
-    const Placements list = list_placements(rules);
-    if (!list.all.empty()) {
+    const Placements list = list_placements(rules, stop);
+    if (!list.all.empty() && !stop) {
         const std::vector<int> start = to_numbers(rules, list, current);
-        // jthread waits for its thread to end when it goes out of scope.
-        std::vector<std::jthread> threads;
-        for (int i = 0; i < problem.threads; i++)
-            threads.emplace_back([&, i] {
-                Search(rules, list, i + 1).run(start, begin, problem.quick_seconds, stop, best);
-            });
+        std::vector<std::thread> threads;
+        threads.reserve(problem.threads);
+        // An exception must not leave a thread, nor skip the joins. Running out of memory
+        // ends that thread's search and keeps the best layout found so far.
+        try {
+            for (int i = 0; i < problem.threads; i++)
+                threads.emplace_back([&, i] {
+                    try {
+                        Search(rules, list, i + 1).run(start, begin, problem, stop, progress, best);
+                    } catch (const std::exception&) {
+                    }
+                });
+        } catch (const std::exception&) {  // a thread could not be started
+        }
+        for (std::thread& thread : threads) thread.join();
+    } else if (!stop) {
+        raise(progress, 1000);  // nothing can be placed, so there is nothing to wait for
     }
-    return best.take();
+    std::optional<Layout> result = best.take();
+    if (result) {
+        double stats[AF_STATS];
+        sum_stats(rules, *result, stats);
+        const Score before = score(rules, stats);
+        add_utilities(rules, *result);
+        sum_stats(rules, *result, stats);
+        // The pieces added can improve the score, which counts as one more find.
+        if (score(rules, stats).better(before)) found(*result, score(rules, stats));
+    }
+    return result;
 }

@@ -1,4 +1,4 @@
-// Solver tests. AFProblem is several MB, so problems live on the heap.
+// Search tests. AFProblem is several MB, so problems live on the heap.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -110,7 +110,7 @@ void goal_exact_edges() {
 // A 3x2 room with a floor surface, one placed table and one unused cup.
 const char* const TWO_PIECES =
     "AF1\n"
-    "limits 4 120 5\n"
+    "limits 4 5\n"
     "grid 3 2\n"
     "2 2 2\n"
     "0 0 6\n"
@@ -143,7 +143,7 @@ void read_round_trip() {
     std::string error;
     CHECK(read_problem(in, *problem, error));
     const AFProblem& r = problem->rules;
-    CHECK(problem->threads == 4 && problem->seconds == 120 && problem->quick_seconds == 5);
+    CHECK(problem->threads == 4 && problem->seconds == 5 && problem->max_rounds == 0);
     CHECK(r.width == 3 && r.height == 2 && r.count == 2);
     CHECK(r.grid[0] == 2 && r.grid[2] == 2 && r.grid[3] == 0 && r.grid[5] == 6);
     CHECK(r.base[0] == 1 && r.base[4] == 5);
@@ -178,7 +178,8 @@ void read_round_trip() {
     CHECK(rejected(with("goal 17 1 16 1", "goal 17 2 16 1")));
     CHECK(rejected(with("pieces 2", "pieces 3")));
     CHECK(rejected(with("pieces 2", "pieces 2049")));
-    CHECK(rejected(with("limits 4 120 5", "limits 0 120 5")));
+    CHECK(rejected(with("limits 4 5", "limits 0 5")));
+    CHECK(rejected(with("limits 4 5", "limits 4 120 5")));
     CHECK(rejected(""));
 }
 
@@ -203,7 +204,8 @@ void read_reports_any_failure() {
     CHECK(!read && !error.empty());
 }
 
-// A problem with an empty room, the given goal and a short quick start.
+// A problem with an empty room and the given goal. The search ends after a fixed number of
+// rounds, with time to spare, so results do not depend on how fast the machine is.
 std::unique_ptr<Problem> room(int width, int height, unsigned selected, unsigned lower) {
     auto problem = std::make_unique<Problem>();
     problem->rules.width = width;
@@ -211,8 +213,8 @@ std::unique_ptr<Problem> room(int width, int height, unsigned selected, unsigned
     problem->rules.selected = selected;
     problem->rules.lower = lower;
     problem->threads = 2;
-    problem->seconds = 120;
-    problem->quick_seconds = 0.1;
+    problem->seconds = 60;
+    problem->max_rounds = 2000;
     return problem;
 }
 
@@ -265,6 +267,7 @@ bool layout_allowed(const AFProblem& rules, const Layout& layout) {
 // Runs the quick start and checks every report: placeable, allowed and strictly better.
 std::optional<Layout> checked_quick(const Problem& problem) {
     std::atomic<bool> stop{false};
+    std::atomic<int> progress{0};
     std::optional<Score> last;
     Layout reported;
     std::atomic<int> inside{0};
@@ -278,7 +281,7 @@ std::optional<Layout> checked_quick(const Problem& problem) {
         last = value;
         reported = layout;
         inside.fetch_sub(1);
-    });
+    }, progress);
     CHECK(best.has_value() == last.has_value());
     if (best) {
         CHECK(places_in_order(problem.rules, *best));
@@ -294,7 +297,7 @@ void placements_group_identical_pieces() {
     add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, 1);
     add_piece(*problem, {{1, 0, 1}, {0, 0, 1}}, APPEAL, 1);
     add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, 2);
-    const Placements list = list_placements(problem->rules);
+    const Placements list = list_placements(problem->rules, std::atomic<bool>{false});
     CHECK(list.kinds.size() == 2);
     CHECK((list.kinds[0].pieces == std::vector<int>{0, 1}));
     // Mirroring a symmetric block covers the same squares, so each kind has two positions.
@@ -322,7 +325,7 @@ void quick_valid() {
         const unsigned selected = 1 + pick(31);
         auto problem = room(3 + pick(5), 2 + pick(4), selected, selected & pick(32));
         problem->threads = 4;
-        problem->quick_seconds = 0.05;
+        problem->max_rounds = 200;
         AFProblem& rules = problem->rules;
         for (int i = 0; i < rules.width * rules.height; i++)
             rules.grid[i] = static_cast<unsigned char>(i < rules.width && pick(2) ? 2 : pick(8) ? 0 : 6);
@@ -381,21 +384,178 @@ void quick_leaves_out_harmful() {
     CHECK(layout_score(problem->rules, *best).total == 1);
 }
 
+// Runs the search on another thread's schedule: sets stop after the delay and returns how
+// long the search took to come back from then.
+std::chrono::milliseconds stop_latency(const Problem& problem, int delay_ms, std::optional<Layout>& best,
+                                       std::atomic<int>& progress) {
+    using Clock = std::chrono::steady_clock;
+    std::atomic<bool> stop{delay_ms == 0};
+    Clock::time_point stopped = Clock::now();
+    std::thread stopper([&] {
+        if (!delay_ms) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        stopped = Clock::now();
+        stop = true;
+    });
+    best = quick_search(problem, stop, [](const Layout&, Score) {}, progress);
+    const Clock::time_point returned = Clock::now();
+    stopper.join();
+    const auto latency = std::chrono::duration_cast<std::chrono::milliseconds>(returned - stopped);
+    std::printf("  stop after %d ms: returned %d ms later\n", delay_ms, static_cast<int>(latency.count()));
+    return latency;
+}
+
 void quick_stops() {
     auto problem = room(8, 4, bit(APPEAL), 0);
     for (int i = 0; i < 40; i++) add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, i);
-    problem->quick_seconds = 30;
+    problem->max_rounds = 0;
+    problem->seconds = 30;
+    std::optional<Layout> best;
+    std::atomic<int> progress{0};
+    CHECK(stop_latency(*problem, 50, best, progress) < std::chrono::milliseconds(250) && best);
+}
+
+// The largest room with 600 different kinds: listing every position takes far longer than
+// a player would wait after pressing Stop. One piece is already placed.
+std::unique_ptr<Problem> huge_room() {
+    auto problem = room(64, 64, bit(APPEAL), 0);
+    for (int i = 0; i < 600; i++) add_piece(*problem, {{0, 0, 1}}, APPEAL, i + 1);
+    place(*problem, 5, 7, 0);
+    problem->max_rounds = 0;
+    problem->seconds = 30;
+    return problem;
+}
+
+void stop_during_listing() {
+    auto problem = huge_room();
+    std::optional<Layout> best;
+    std::atomic<int> progress{0};
+    CHECK(stop_latency(*problem, 0, best, progress) < std::chrono::milliseconds(50));
+    CHECK(best && best->size() == 1 && (*best)[0].index == 5 && (*best)[0].x == 7);
+}
+
+// The first delay lands while positions are being listed. The second is long enough for the
+// listing to finish on this kind of machine, so that it lands while the room is being refilled.
+void stop_during_search() {
+    auto problem = huge_room();
+    for (int delay : {200, 3000}) {
+        std::optional<Layout> best;
+        std::atomic<int> progress{0};
+        CHECK(stop_latency(*problem, delay, best, progress) < std::chrono::milliseconds(250));
+        CHECK(best && !best->empty());
+    }
+}
+
+// Food boxes and the like fill free space afterwards, but only where they harm nothing.
+void utility_added_last() {
+    struct Case { int stat; double value; unsigned lower; bool limit; bool added; };
+    // Appeal is raised, Comfort is selected (lowered where given), Health is unselected.
+    const Case cases[] = {
+        {APPEAL, 0, 0, false, true},
+        {APPEAL, 2, 0, false, true},
+        {HEALTH, 1, 0, false, true},
+        {HEALTH, -1, 0, false, false},
+        {APPEAL, -1, 0, false, false},
+        {COMFORT, 1, bit(COMFORT), false, false},
+        {COMFORT, -1, bit(COMFORT), false, true},
+        // A Max of 1 on raised Appeal, and a Min of 0 on lowered Comfort, are hard limits.
+        {APPEAL, 2, 0, true, false},
+        {COMFORT, -1, bit(COMFORT), true, false},
+    };
+    for (const Case& c : cases)
+        for (bool stopped : {false, true}) {
+            auto problem = room(2, 1, bit(APPEAL) | bit(COMFORT), c.lower);
+            if (c.limit && c.stat == APPEAL) {
+                problem->rules.caps = bit(APPEAL);
+                problem->rules.maximum[APPEAL] = 1;
+            }
+            if (c.limit && c.stat == COMFORT) problem->rules.targets = bit(COMFORT);
+            problem->max_rounds = 50;
+            // The placed piece must stay where it is.
+            add_piece(*problem, {{0, 0, 1}}, APPEAL, 0);
+            add_piece(*problem, {{0, 0, 1}}, c.stat, c.value);
+            problem->rules.shape[1].utility = 1;
+            place(*problem, 0, 1, 0);
+            std::optional<Layout> best;
+            std::atomic<int> progress{0};
+            if (stopped) stop_latency(*problem, 0, best, progress);
+            else best = checked_quick(*problem);
+            CHECK(best);
+            // A search that runs may rearrange the pieces when that scores better.
+            const bool present = std::any_of(best->begin(), best->end(),
+                                             [](const Placed& p) { return p.index == 1; });
+            CHECK(present == c.added);
+            CHECK(places_in_order(problem->rules, *best) && layout_allowed(problem->rules, *best));
+            if (stopped) CHECK((*best)[0].index == 0 && (*best)[0].x == 1);
+        }
+    // Only utility pieces are added, and one may hang from another that comes later.
+    auto problem = room(2, 2, bit(APPEAL), 0);
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 0);
+    add_piece(*problem, {{0, 0, 3}, {0, 1, 1}}, APPEAL, 0);
+    add_piece(*problem, {{0, 0, 2}}, APPEAL, 0);
+    problem->rules.shape[1].utility = problem->rules.shape[2].utility = 1;
+    std::optional<Layout> best;
+    std::atomic<int> progress{0};
+    stop_latency(*problem, 0, best, progress);
+    CHECK(best && best->size() == 2 && (*best)[0].index == 2 && (*best)[1].index == 1);
+    CHECK(places_in_order(problem->rules, *best));
+    // An overlay is never laid over a solid square.
+    auto solid = room(1, 1, bit(APPEAL), 0);
+    solid->rules.grid[0] = 1;
+    add_piece(*solid, {{0, 0, 5}}, APPEAL, 0);
+    solid->rules.shape[0].utility = 1;
+    stop_latency(*solid, 0, best, progress);
+    CHECK(best && best->empty());
+}
+
+void progress_moves() {
+    auto problem = room(8, 4, bit(APPEAL), 0);
+    for (int i = 0; i < 12; i++) add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, i);
+    problem->max_rounds = 0;
+    problem->seconds = 0.4;
+    for (bool stopped : {false, true}) {
+        std::atomic<bool> stop{false}, finished{false};
+        std::atomic<int> progress{0};
+        bool fell = false, between = false;
+        std::thread watcher([&] {
+            int last = 0;
+            for (int polls = 0; !finished; polls++) {
+                const int now = progress;
+                fell |= now < last;
+                between |= now > 0 && now < 1000;
+                last = now;
+                if (stopped && polls == 20) stop = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+        quick_search(*problem, stop, [](const Layout&, Score) {}, progress);
+        finished = true;
+        watcher.join();
+        CHECK(!fell && between);
+        CHECK(stopped ? progress < 1000 : progress == 1000);
+    }
+    // A fixed number of rounds, or nothing that can be placed, also counts as finished.
     std::atomic<bool> stop{false};
-    std::chrono::steady_clock::time_point stopped;
-    std::thread stopper([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        stopped = std::chrono::steady_clock::now();
-        stop = true;
-    });
-    const auto best = quick_search(*problem, stop, [](const Layout&, Score) {});
-    const auto returned = std::chrono::steady_clock::now();
-    stopper.join();
-    CHECK(best && returned - stopped < std::chrono::milliseconds(250));
+    std::atomic<int> progress{0};
+    problem->max_rounds = 3;
+    problem->seconds = 60;
+    quick_search(*problem, stop, [](const Layout&, Score) {}, progress);
+    CHECK(progress == 1000);
+    progress = 0;
+    problem->rules.count = 0;
+    quick_search(*problem, stop, [](const Layout&, Score) {}, progress);
+    CHECK(progress == 1000);
+}
+
+// No layout meets the goal: show the closest one.
+void unreachable_target() {
+    auto problem = room(2, 1, bit(COMFORT), bit(COMFORT));
+    problem->rules.base[COMFORT] = 2;
+    add_piece(*problem, {{0, 0, 1}}, COMFORT, 1);
+    add_piece(*problem, {{0, 0, 1}}, COMFORT, 3);
+    place(*problem, 1, 0, 0);
+    const auto best = checked_quick(*problem);
+    CHECK(best && layout_score(problem->rules, *best).shortfall == 2);
 }
 
 void quick_starts_over_limit() {
@@ -427,23 +587,39 @@ void quick_tells_empty_from_none() {
 
 }  // namespace
 
-int main() {
-    goal_lowered_defaults_to_zero();
-    goal_lowered_max();
-    goal_raised_min_is_target();
-    goal_total();
-    goal_limits();
-    goal_exact_edges();
-    read_round_trip();
-    read_reports_any_failure();
-    placements_group_identical_pieces();
-    quick_never_worse();
-    quick_valid();
-    quick_stacks_furniture();
-    quick_reaches_targets();
-    quick_leaves_out_harmful();
-    quick_stops();
-    quick_starts_over_limit();
-    quick_tells_empty_from_none();
-    std::printf("PASS: goals, problem reading, placements and quick start\n");
+// Give a test's name as the argument to run only that one.
+int main(int argc, char** argv) {
+#define TEST(name) {#name, name}
+    const std::pair<const char*, void (*)()> tests[] = {
+    TEST(goal_lowered_defaults_to_zero),
+    TEST(goal_lowered_max),
+    TEST(goal_raised_min_is_target),
+    TEST(goal_total),
+    TEST(goal_limits),
+    TEST(goal_exact_edges),
+    TEST(read_round_trip),
+    TEST(read_reports_any_failure),
+    TEST(placements_group_identical_pieces),
+    TEST(quick_never_worse),
+    TEST(quick_valid),
+    TEST(quick_stacks_furniture),
+    TEST(quick_reaches_targets),
+    TEST(quick_leaves_out_harmful),
+    TEST(quick_stops),
+    TEST(stop_during_listing),
+    TEST(stop_during_search),
+    TEST(utility_added_last),
+    TEST(progress_moves),
+    TEST(unreachable_target),
+    TEST(quick_starts_over_limit),
+    TEST(quick_tells_empty_from_none),
+    };
+    int ran = 0;
+    for (const auto& [name, test] : tests)
+        if (argc < 2 || std::string(argv[1]) == name) {
+            test();
+            ran++;
+        }
+    CHECK(ran > 0);
+    std::printf("PASS: %d tests\n", ran);
 }

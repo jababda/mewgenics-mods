@@ -1,4 +1,4 @@
-/* Problem types, placement rules and the old layout search, shared by the mod and the solver.
+/* Problem types, placement rules and the old layout search, shared by the mod and the new search.
    No game pointers, ownership changes, or platform calls. */
 #ifndef AF_RULES_H
 #define AF_RULES_H
@@ -109,7 +109,7 @@ static int af_within_caps(const AFProblem* p,const double stats[AF_STATS]) {
     for(int i=0;i<AF_STATS;i++)if(af_over_limit(p,i,stats[i])>1e-8)return 0;
     return 1;
 }
-/* The exact solver's goal: no limit broken, then least shortfall, then highest total.
+/* The new search's goal: no limit broken, then least shortfall, then highest total.
    Only selected stats count. Inline, because the mod does not call these yet. */
 static inline int af_allowed(const AFProblem* p,const double stats[AF_STATS]) {
     for(int i=0;i<AF_STATS;i++)if((p->selected&(1u<<i))&&af_over_limit(p,i,stats[i])>0)return 0;
@@ -275,7 +275,7 @@ static void af_place(const AFProblem* p,AFSearch* s,int mode) {
             int i=s->order[at];if(s->trial.placement[i].used)continue;
             int g=s->geometry[i];
             if(s->failed[g]&&(!s->needs_surface[i]||s->failed[g]==surfaces))continue;
-            const AFShape* shape=&p->shape[i];AFPlacement choice={0};unsigned options=0;
+            const AFShape* shape=&p->shape[i];AFPlacement choice={0,0,0,0,0};unsigned options=0;
             if(mode) {
                 if(mode==1?!shape->utility:shape->utility)continue;
                 int safe=1,helps=0;

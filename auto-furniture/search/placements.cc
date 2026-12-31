@@ -67,7 +67,7 @@ std::vector<AFCell> room_cells(const AFShape& shape, int x, int y, int sx) {
     return cells;
 }
 
-Placements list_placements(const AFProblem& problem) {
+Placements list_placements(const AFProblem& problem, const std::atomic<bool>& stop) {
     Placements result;
     std::map<std::tuple<std::vector<CellKey>, std::vector<double>, int>, int> known;
     for (int i = 0; i < problem.count; i++) {
@@ -80,7 +80,7 @@ Placements list_placements(const AFProblem& problem) {
         if (added) result.kinds.push_back({});
         result.kinds[entry->second].pieces.push_back(i);
     }
-    for (int kind = 0; kind < static_cast<int>(result.kinds.size()); kind++)
+    for (int kind = 0; kind < static_cast<int>(result.kinds.size()) && !stop; kind++)
         add_placements(problem, kind, result);
     return result;
 }
