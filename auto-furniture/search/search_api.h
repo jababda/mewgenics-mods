@@ -1,11 +1,7 @@
 /* The search as the mod's C code sees it. Call these from one thread, the game's: none of them
    waits for a search, and none lets an error out. */
 #pragma once
-/* rules.h also holds functions this file's users may not call, which clang would report. */
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
 #include "../rules.h"
-#pragma GCC diagnostic pop
 
 #ifdef __cplusplus
 extern "C" {

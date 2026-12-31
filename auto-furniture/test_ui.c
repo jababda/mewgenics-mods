@@ -22,7 +22,8 @@ typedef struct {char name[32];wchar_t text[AF_TEXT_BYTES];} TestField;
 static TestField fields[64];static unsigned field_count;
 static void* test_child(void* clip,GameString* name) {
     (void)clip;child_lookups++;
-    if(missing_child)return NULL;
+    /* The panel's hover shapes are not text fields, and these checks do not need them. */
+    if(missing_child||!strncmp(name->data,"fx",2))return NULL;
     for(unsigned i=0;i<field_count;i++)if(!strcmp(fields[i].name,name->data))return &fields[i];
     assert(field_count<64);TestField* field=&fields[field_count++];
     strcpy(field->name,name->data);return field;
@@ -38,12 +39,41 @@ static void test_set_text(TestField* field,GameString* value,byte a,byte b) {
     assert(value->size<AF_TEXT_BYTES);memcpy(field->text,text,value->size*sizeof(wchar_t));
     field->text[value->size]=0;text_writes++;
 }
+/* Just enough of the game for ui_update and ui_input to run over a fake scene. No new
+   renderer can be made here, so only the controls a test attaches are ever drawn. */
+static double fake_mouse[2];
+static void* test_nothing(void* ignored) {(void)ignored;return NULL;}
+static void test_world(void* transform,double* world,double* local) {(void)transform;world[0]=local[0];world[1]=local[1];}
+static void* test_matrix(void* clip,float* matrix) {(void)clip;memset(matrix,0,6*sizeof(*matrix));return matrix;}
+static double* test_camera(void* camera,double* world) {(void)camera;return world;}
+static void test_mouse(void* renderer,double* local,double* world,void* clip,double scale) {
+    (void)renderer;(void)world;(void)clip;(void)scale;memcpy(local,fake_mouse,sizeof(fake_mouse));
+}
+static void test_localize(void* table,void* value,void* key) {(void)table;(void)value;(void)key;}
+static void test_free(void* value) {(void)value;}
 static void* test_function(unsigned rva) {
+    if(rva==0x96b3e0||rva==0x4a300)return (void*)test_nothing;
+    if(rva==0x9b4f60)return (void*)test_world;
+    if(rva==0x9b1880)return (void*)test_matrix;
+    if(rva==0x9796d0)return (void*)test_camera;
+    if(rva==0x97b130)return (void*)test_mouse;
+    if(rva==0x962430)return (void*)test_localize;
+    if(rva==0x52290)return (void*)test_free;
     if(rva==0x99a0e0)return (void*)test_child;
     if(rva==0x5b150)return (void*)test_wide;
     if(rva==0x98e8a0)return (void*)test_set_text;
     assert(!"Unexpected native rendering call");return NULL;
 }
+static AFSearchView fake_view;
+static int fake_stops,fake_abandons,fake_refused;
+int af_search_begin(const AFProblem* wanted,const AFLayout* start) {
+    (void)wanted;(void)start;memset(&fake_view,0,sizeof(fake_view));
+    if(fake_refused)return 0;
+    fake_view.running=1;return 1;
+}
+void af_search_stop(void) {fake_stops++;}
+void af_search_abandon(void) {fake_abandons++;memset(&fake_view,0,sizeof(fake_view));}
+void af_search_view(AFSearchView* view) {*view=fake_view;}
 static void attach_control(Control* c,byte* memory,byte* transform) {
     memset(c,0,sizeof(*c));memset(memory,0,0x100);
     uint64_t gen=7;memcpy(memory,&gen,8);c->renderer=memory+8;c->generation=gen;
@@ -52,7 +82,7 @@ static void attach_control(Control* c,byte* memory,byte* transform) {
 static void content_cache(void) {
     byte memory[0x100],row_memory[0x100],transform[0xb0]={0};
     memset(&ui_state,0,sizeof(ui_state));ui_state.focus=-1;ui_state.selected=AF_ALL_STATS;
-    strcpy(ui_state.room,"Attic");strcpy(ui_status,"Ready.");plan_ready=0;
+    strcpy(ui_state.room,"Attic");strcpy(ui_status,"Ready.");plan_searched=0;
     attach_control(&ui_state.panel,memory,transform);
     missing_child=1;ui_panel_content();assert(!ui_state.panel.content_ready);
     missing_child=0;ui_panel_content();assert(ui_state.panel.content_ready&&text_writes==52);
@@ -64,9 +94,9 @@ static void content_cache(void) {
     assert(!strcmp(ui_state.panel.text[2],"12|")&&text_writes>writes);
     ui_state.focus=-1;ui_state.selected=0;include_utilities=1;ui_panel_content();
     assert(!strcmp(ui_state.panel.text[2],"12")&&!strcmp(ui_state.panel.text[1],"")&&!strcmp(ui_state.panel.text[26],"X"));
-    plan_ready=1;plan_original_stats[0]=2;search.best.stats[0]=5;ui_panel_content();
+    plan_searched=1;plan_view.has_layout=1;plan_original_stats[0]=2;plan_view.best.stats[0]=5;ui_panel_content();
     assert(!strcmp(ui_state.panel.text[4],"2.0")&&!strcmp(ui_state.panel.text[5],"5.0")&&!strcmp(ui_state.panel.text[29],"+3.0"));
-    plan_ready=0;ui_panel_content();assert(!strcmp(ui_state.panel.text[5],"-"));
+    plan_searched=0;ui_panel_content();assert(!strcmp(ui_state.panel.text[5],"-"));
     af_copy(af_strings[AF_CALCULATE],AF_TEXT_BYTES,"Calculate translated");af_text_revision++;
     ui_panel_content();
     unsigned at=0;while(at<field_count&&strcmp(fields[at].name,"calculate"))at++;
@@ -94,7 +124,178 @@ static void content_cache(void) {
     attach_control(&ui_state.pin_rows[0],row_memory,transform);missing_child=1;ui_pins_content();
     assert(!ui_state.pins.content_ready);missing_child=0;ui_pins_content();assert(ui_state.pins.content_ready);
     memset(&ui_state,0,sizeof(ui_state));ui_state.focus=-1;ui_state.selected=AF_ALL_STATS;
-    pinned_count=0;include_utilities=0;plan_ready=0;
+    pinned_count=0;include_utilities=0;plan_drop();
+}
+
+static unsigned passed_on,search_logs;
+static unsigned char native_input(void* input,void* event) {(void)input;(void)event;passed_on++;return 99;}
+static void test_log(const char* mod,const char* format,...) {
+    (void)mod;
+    va_list arguments;va_start(arguments,format);
+    char line[400];vsnprintf(line,sizeof(line),format,arguments);va_end(arguments);
+    if(strstr(line,"Search ended"))search_logs++;
+}
+
+/* One room, one camera for the panel's layer, and a panel that is already drawn. */
+static struct {
+    byte owner[2][0x100],scene[0x500],entity[16],root[0x3ed8],rooms[24],cameras[24];
+    byte room[0x200],camera[0x200],mask[16],transform[0xb0],panel[0x100],panel_transform[0xb0];
+    byte* room_list[1];byte* camera_list[1];
+} house;
+static void put(byte* at,const void* value) {memcpy(at,&value,sizeof(value));}
+static void* owner(int which) {return house.owner[which]+8;}
+static void native_update(void* ui) {(void)ui;}
+/* One frame of the real hook. */
+static void update_house(int which) {update(owner(which));}
+static void open_panel(void) {
+    plan_drop();memset(&house,0,sizeof(house));memset(&ui_state,0,sizeof(ui_state));
+    int one=1,layer=42;unsigned bits=1u<<(42%32);double unit=1;
+    for(int i=0;i<2;i++) {
+        uint64_t gen=7+(unsigned)i;memcpy(house.owner[i],&gen,8);
+        put(house.owner[i]+8+0x18,house.entity);house.owner[i][8+0x78]=1;
+    }
+    put(house.entity+8,house.scene);put(house.scene+0x20,house.root);
+    put(house.root+0x3ed0,house.rooms);put(house.root+0x70,house.cameras);
+    house.room_list[0]=house.room;house.camera_list[0]=house.camera;
+    memcpy(house.rooms+12,&one,4);put(house.rooms+16,house.room_list);
+    memcpy(house.cameras+12,&one,4);put(house.cameras+16,house.camera_list);
+    put(house.camera+0xc8,house.mask);memcpy(house.mask+4,&bits,4);
+    put(house.camera+0x38,house.transform);memcpy(house.transform+0x98,&unit,8);
+    ui_state.owner=owner(0);ui_state.scene=house.scene;ui_state.generation=7;ui_state.allowed=1;
+    ui_state.focus=-1;ui_state.selected=AF_ALL_STATS;ui_state.modal=1;
+    strcpy(ui_state.room,"Attic");strcpy(ui_status,"Ready.");
+    attach_control(&ui_state.panel,house.panel,house.panel_transform);
+    memcpy(ui_state.panel.renderer+0x54,&layer,4);
+    initialized=2;ui_enabled=1;original_input=native_input;original_update=native_update;field_count=0;
+    update_house(0);
+    assert(ui_state.modal==1&&ui_state.panel.renderer[0x51]);
+}
+/* What preview does once the room is captured. */
+static void start_search(void) {
+    static AFLayout start;
+    assert(plan_begin(&start));
+    report("Searching...");
+}
+/* What the search reports once it is over. */
+static void end_search(int has_layout,int shortfall) {
+    fake_view.running=0;fake_view.has_layout=has_layout;fake_view.shortfall=shortfall;
+}
+static unsigned char key_down(int key) {
+    byte event[0x40]={0};int type=768;
+    memcpy(event,&type,4);memcpy(event+0x18,&key,4);
+    return ui_input(NULL,event);
+}
+static unsigned char click(int target) {
+    byte event[0x40]={0};int type=1025;
+    memcpy(event,&type,4);event[0x18]=1;
+    fake_mouse[0]=panel_boxes[target].x+panel_boxes[target].w/2;
+    fake_mouse[1]=panel_boxes[target].y+panel_boxes[target].h/2;
+    unsigned char result=ui_input(NULL,event);
+    type=1026;memcpy(event,&type,4);ui_input(NULL,event);
+    return result;
+}
+static const wchar_t* shown(const char* name) {
+    for(unsigned i=0;i<field_count;i++)if(!strcmp(fields[i].name,name))return fields[i].text;
+    return L"";
+}
+
+static void search_locks_the_panel(void) {
+    open_panel();strcpy(ui_state.minimum[0],"12");start_search();
+    for(int at=0;at<24;at++)assert(ui_available(1,at)==(at==0||at==18));
+    ui_state.focus=0;
+    const int keys[]={30,42,76,43,40}; /* 1, Backspace, Delete, Tab, Enter */
+    for(unsigned i=0;i<sizeof(keys)/sizeof(*keys);i++)assert(key_down(keys[i])==0);
+    assert(!strcmp(ui_state.minimum[0],"12")&&!ui_state.maximum[0][0]&&ui_state.focus==0);
+    /* A stray click changes nothing, and in particular does not lose the search. */
+    ui_state.focus=-1;int abandoned=fake_abandons;
+    for(int at=1;at<24;at++)if(at!=18)assert(click(at)==0);
+    assert(ui_state.selected==AF_ALL_STATS&&!ui_state.lower&&ui_state.focus==-1&&
+           !ui_state.action&&!include_utilities&&ui_state.modal==1);
+    assert(fake_abandons==abandoned&&!fake_stops&&plan_running());
+}
+static void cover_keeps_the_search(size_t flag) {
+    open_panel();start_search();
+    int abandoned=fake_abandons;unsigned before_input=passed_on;
+    house.scene[flag]=1;
+    for(int i=0;i<100;i++)update_house(0);
+    assert(plan_running()&&fake_abandons==abandoned&&!fake_stops&&ui_state.modal==1);
+    assert(!ui_state.panel.renderer[0x51]);
+    /* The screen on top gets the input. */
+    assert(key_down(41)==99&&click(0)==99&&passed_on>before_input&&ui_state.modal==1&&plan_running());
+    house.scene[flag]=0;update_house(0);
+    assert(ui_state.modal==1&&ui_state.panel.renderer[0x51]&&plan_running());
+}
+static void result_survives_cover(void) {
+    open_panel();start_search();
+    house.scene[0x4b0]=1;update_house(0);
+    end_search(1,0);fake_view.best.stats[4]=82;
+    unsigned logs=search_logs;
+    update_house(0);update_house(0);
+    assert(!plan_running()&&plan_ready()&&search_logs==logs+1);
+    assert(!strcmp(ui_status,"Calculation complete."));
+    house.scene[0x4b0]=0;update_house(0);
+    assert(ui_available(1,19)&&plan_view.best.stats[4]==82);
+    assert(!wcscmp(shown("new4"),L"82.0")&&!wcscmp(shown("status"),L"Calculation complete."));
+}
+static void leaving_abandons(void) {
+    open_panel();start_search();
+    int abandoned=fake_abandons;
+    ((byte*)owner(0))[0x78]=0;update_house(0);
+    assert(fake_abandons==abandoned+1&&!plan_searched&&!plan_running()&&!ui_state.modal);
+    assert(!ui_state.panel.renderer[0x51]);
+    /* A new furniture screen, and the same one over a new scene. */
+    open_panel();start_search();abandoned=fake_abandons;
+    update_house(1);
+    assert(fake_abandons==abandoned+1&&!plan_searched&&!plan_running()&&!ui_state.modal);
+    open_panel();start_search();abandoned=fake_abandons;
+    ui_state.scene=house.entity;update_house(0);
+    assert(fake_abandons==abandoned+1&&!plan_searched&&!ui_state.modal);
+    /* Escape and the close button, then straight back to a new calculation. */
+    for(int way=0;way<2;way++) {
+        open_panel();start_search();fake_view.has_layout=1;update_house(0);abandoned=fake_abandons;
+        if(way)click(0);else key_down(41);
+        assert(fake_abandons==abandoned+1&&!plan_searched&&!ui_state.modal&&!plan_view.has_layout);
+        ui_state.modal=1;start_search();update_house(0);
+        assert(plan_running()&&!plan_view.has_layout);
+    }
+    /* A Calculate still waiting for the next update does not start once the panel is closed. */
+    open_panel();ui_state.action=1;key_down(41);assert(!ui_state.action);
+}
+static void stop_keeps_the_result(void) {
+    open_panel();start_search();
+    int abandoned=fake_abandons,stopped=fake_stops;
+    click(18);
+    assert(fake_stops==stopped+1&&fake_abandons==abandoned&&!ui_state.action&&plan_running());
+    end_search(1,0);update_house(0);
+    assert(plan_ready()&&ui_available(1,19)&&ui_available(1,18)&&fake_abandons==abandoned);
+}
+static void search_endings(void) {
+    open_panel();start_search();end_search(1,3);update_house(0);
+    assert(plan_ready()&&!strcmp(ui_status,"Calculation complete. Some targets are still unmet."));
+    open_panel();start_search();
+    unsigned logs=search_logs;
+    update_house(0);assert(plan_running()&&!plan_ready()&&!strcmp(ui_status,"Searching..."));
+    end_search(0,0);update_house(0);
+    assert(!plan_ready()&&!ui_available(1,19)&&search_logs==logs+1);
+    assert(!strcmp(ui_status,"No layout found within your limits. Change a limit or unpin furniture."));
+    open_panel();fake_refused=1;
+    static AFLayout start;assert(!plan_begin(&start)&&!plan_searched&&!plan_running());
+    fake_refused=0;
+}
+static void search_tests(void) {
+    log_message=test_log;
+    search_locks_the_panel();
+    cover_keeps_the_search(0x4da);
+    cover_keeps_the_search(0x4b0);
+    result_survives_cover();
+    leaving_abandons();
+    stop_keeps_the_result();
+    search_endings();
+    plan_drop();log_message=NULL;fake_stops=fake_abandons=0;
+    memset(&ui_state,0,sizeof(ui_state));ui_state.focus=-1;ui_state.selected=AF_ALL_STATS;
+    ui_enabled=0;initialized=0;original_input=NULL;original_update=NULL;
+    field_count=0;text_writes=child_lookups=0;memset(af_strings,0,sizeof(af_strings));
+    puts("Search UI checks passed: locked panel, cover, finish while covered, leaving, Stop, endings.");
 }
 
 static unsigned char native_hit(void* button) {(void)button;hits++;return 42;}
@@ -184,10 +385,7 @@ static void startup_diagnostics(void) {
 }
 int main(int argc,char** argv) {
     startup_diagnostics();
-    ULONGLONG deadline=GetTickCount64()+10000;
-    plan_cancel=0;assert(!search_stopped(&deadline));
-    plan_cancel=1;assert(search_stopped(&deadline));
-    plan_cancel=0;deadline=GetTickCount64();assert(search_stopped(&deadline));
+    search_tests();
     content_cache();
     piece_entry_snapshot();
     if(argc==2)translation_catalog(argv[1]);
@@ -296,16 +494,17 @@ int main(int argc,char** argv) {
     renderer[15]=1;control_hide(c);assert(renderer[0x51]==1);
     renderer[15]=0;control_show(c,"",3,4,0.5,42);
 
-    owner[0x78]=0;ui_state.modal=1;plan_cancel=0;
+    static AFLayout start;
+    owner[0x78]=0;ui_state.modal=1;assert(plan_begin(&start));
     reads=0;ui_update(owner);
-    assert(!renderer[0x51]&&!ui_state.modal&&plan_cancel&&reads==7);
+    assert(!renderer[0x51]&&!ui_state.modal&&fake_abandons==1&&reads==7);
     reads=0;
     for(int i=0;i<400;i++)ui_update(owner);
     printf("Inactive UI, 400 updates: %u reads\n",reads);
     assert(reads==2000);
     /* Closing again after a re-open still hides the panel and cancels work. */
-    control_show(c,"",1,2,0.5,42);ui_state.modal=1;plan_cancel=0;
-    ui_close();assert(!renderer[0x51]&&!ui_state.modal&&plan_cancel);
+    control_show(c,"",1,2,0.5,42);ui_state.modal=1;assert(plan_begin(&start));
+    ui_close();assert(!renderer[0x51]&&!ui_state.modal&&fake_abandons==2);
     puts("Auto Furniture UI checks passed.");
     return 0;
 }

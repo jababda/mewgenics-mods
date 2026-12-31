@@ -7,8 +7,7 @@ Build from the repository root:
 python -B mods/auto-furniture/build.py --exe "<game>/Mewgenics.exe" --zig "<toolchain>/zig.exe"
 python -B mods/auto-furniture/test_probe.py
 python -B mods/auto-furniture/test_launcher.py --exe "<game>/Mewgenics.exe"
-& "<toolchain>/zig.exe" cc -O2 -UNDEBUG -Wall -Wextra -Werror mods/auto-furniture/test_solver.c -o mods/auto-furniture/build/test_solver.exe
-./mods/auto-furniture/build/test_solver.exe
+python -B mods/auto-furniture/search/build_search.py --zig "<toolchain>/zig.exe" --test
 python -B mods/auto-furniture/package.py
 ```
 
@@ -34,8 +33,8 @@ CreateProcess call, working directory, literal arguments and existing-process
 detection. No test installs into the real game or reads saves.
 
 `test_probe.py` checks native snapshot safety, UI layout fixtures, input bounds,
-asset pairing and disposable-save helpers. `test_solver.c` checks scoring,
-placement, bounds, support and utility-fill behavior. These are offline checks,
+asset pairing and disposable-save helpers. The search tests check scoring,
+placement, bounds, support and the search itself. These are offline checks,
 not proof of in-game rendering or a full manager lifecycle.
 
 `session.py` supports backed-up, disposable campaign testing. Read its commands

@@ -686,6 +686,129 @@ void quick_tells_empty_from_none() {
     CHECK(!checked_quick(*problem));
 }
 
+// The placement rules in rules.h, which the mod itself also uses.
+void rules_fits() {
+    auto problem = room(4, 3, bit(APPEAL), 0);
+    AFProblem& p = problem->rules;
+    for (int x = 0; x < 4; x++) p.grid[x] = 2;
+    add_piece(*problem, {{0, 0, 3}, {0, 1, 1}}, APPEAL, 1);
+    AFShape& s = p.shape[0];
+    CHECK(af_fits(&p, p.grid, &s, {0, 0, 1, 1, 1}));
+    CHECK(!af_fits(&p, p.grid, &s, {0, 1, 1, 1, 1}));   // nothing to stand on
+    CHECK(!af_fits(&p, p.grid, &s, {0, 0, 1, -1, 1}));  // upside down, so out of the room
+    CHECK(!af_fits(&p, p.grid, &s, {4, 0, 1, 1, 1}));
+    CHECK(!af_fits(&p, p.grid, &s, {0, 0, 2, 1, 1}));
+    p.grid[4] = 6;
+    CHECK(!af_fits(&p, p.grid, &s, {0, 0, 1, 1, 1}));
+    // An overlay may go over a solid square but not over a surface or another overlay.
+    p.grid[4] = 1;
+    s.cells[1].value = 5;
+    CHECK(af_fits(&p, p.grid, &s, {0, 0, 1, 1, 1}));
+    p.grid[4] = 2;
+    CHECK(!af_fits(&p, p.grid, &s, {0, 0, 1, 1, 1}));
+}
+
+// A table listed after the cup it holds: the order is found by placing what fits, repeatedly.
+void rules_rebuild() {
+    auto problem = room(1, 3, bit(APPEAL), 0);
+    AFProblem& p = problem->rules;
+    add_piece(*problem, {{0, 0, 3}, {0, 1, 1}}, APPEAL, 5);
+    add_piece(*problem, {{0, 0, 2}}, APPEAL, 1);
+    p.base[APPEAL] = 2;
+    unsigned char grid[AF_CELLS];
+    AFLayout layout = {};
+    layout.placement[0] = {0, 0, 1, 1, 1};
+    layout.placement[1] = {0, 0, 1, 1, 1};
+    CHECK(af_rebuild(&p, &layout, grid, 0));
+    CHECK(layout.used == 2 && layout.stats[APPEAL] == 8 && grid[0] == 2 && grid[1] == 1);
+    layout.placement[1].used = 0;
+    CHECK(!af_rebuild(&p, &layout, grid, 0));
+    CHECK(layout.placement[0].used);
+    CHECK(af_rebuild(&p, &layout, grid, 1));
+    CHECK(!layout.placement[0].used && layout.used == 0 && layout.stats[APPEAL] == 2);
+}
+
+// Whatever holds up or shares squares with a fixed piece is fixed too.
+void rules_dependencies() {
+    auto problem = room(4, 3, bit(APPEAL), 0);
+    add_piece(*problem, {{0, 0, 3}}, APPEAL, 0);
+    add_piece(*problem, {{0, 0, 2}}, APPEAL, 0);
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 0);
+    AFLayout layout = {};
+    layout.placement[0] = layout.placement[1] = {1, 1, 1, 1, 1};
+    layout.placement[2] = {2, 1, 1, 1, 1};
+    unsigned char fixed[AF_ITEMS] = {1};
+    af_fix_dependencies(&problem->rules, &layout, fixed);
+    CHECK(fixed[1] && !fixed[2]);
+}
+
+// The search never starts from an upside-down piece, nor from what one was holding up.
+void rules_inverted() {
+    auto problem = room(2, 2, bit(APPEAL), 0);
+    AFProblem& p = problem->rules;
+    add_piece(*problem, {{0, 0, 2}}, APPEAL, 1);
+    add_piece(*problem, {{0, 0, 3}, {0, 1, 1}}, APPEAL, 5);
+    add_piece(*problem, {{0, 0, 1}}, APPEAL, 2);
+    AFLayout layout = {};
+    layout.placement[0] = {0, 0, 1, -1, 1};
+    layout.placement[1] = {0, 0, 1, 1, 1};
+    layout.placement[2] = {1, 0, -1, 1, 1};
+    unsigned char grid[AF_CELLS];
+    CHECK(af_rebuild(&p, &layout, grid, 0) && layout.used == 3);
+    af_drop_inverted(&p, &layout, grid);
+    CHECK(!layout.placement[0].used && !layout.placement[1].used && layout.placement[2].used);
+    CHECK(layout.used == 1 && layout.stats[APPEAL] == 2);
+}
+
+// The Min and Max boxes: what is typed, and a Max at or below the Min.
+void rules_bounds_text() {
+    double value;
+    CHECK(af_parse_bound("", &value) == 0);
+    CHECK(af_parse_bound("0", &value) == 1 && value == 0);
+    CHECK(af_parse_bound("12.5", &value) == 1 && value == 12.5);
+    CHECK(af_parse_bound("-1", &value) == 1 && value == -1);
+    for (const char* bad : {".", "-", "-1000001", "1000001", "nan", "inf", "5junk"})
+        CHECK(af_parse_bound(bad, &value) == -1);
+    CHECK(af_correct_max(10, 5) == 11 && af_correct_max(10, 10) == 11 && af_correct_max(0, 0) == 1);
+    CHECK(af_correct_max(10, 12) == 12 && af_correct_max(999999, 0) == 1000000);
+}
+
+void rules_validation() {
+    auto problem = room(2, 2, bit(COMFORT) | bit(APPEAL), 0);
+    AFProblem& p = problem->rules;
+    add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, 1);
+    CHECK(af_valid_problem(&p));
+    auto refused = [&](auto change) {
+        auto copy = std::make_unique<AFProblem>(p);
+        change(*copy);
+        return !af_valid_problem(copy.get());
+    };
+    CHECK(refused([](AFProblem& q) { q.width = 65; }));
+    CHECK(refused([](AFProblem& q) { q.height = 0; }));
+    CHECK(refused([](AFProblem& q) { q.count = AF_ITEMS + 1; }));
+    CHECK(refused([](AFProblem& q) { q.selected = 0; }));
+    CHECK(refused([](AFProblem& q) { q.selected = 32; }));
+    CHECK(refused([](AFProblem& q) { q.targets = bit(HEALTH); }));
+    CHECK(refused([](AFProblem& q) { q.caps = bit(HEALTH); }));
+    CHECK(refused([](AFProblem& q) { q.lower = bit(HEALTH); }));
+    CHECK(refused([](AFProblem& q) { q.minimum[0] = NAN; }));
+    CHECK(refused([](AFProblem& q) { q.maximum[0] = -1000001; }));
+    CHECK(refused([](AFProblem& q) { q.base[APPEAL] = NAN; }));
+    CHECK(refused([](AFProblem& q) { q.grid[3] = 9; }));
+    CHECK(refused([](AFProblem& q) { q.shape[0].count = 0; }));
+    CHECK(refused([](AFProblem& q) { q.shape[0].stats[APPEAL] = NAN; }));
+    CHECK(refused([](AFProblem& q) { q.shape[0].cells[1] = q.shape[0].cells[0]; }));
+    CHECK(refused([](AFProblem& q) { q.shape[0].cells[0].x = 24; }));
+    CHECK(refused([](AFProblem& q) { q.shape[0].cells[0].value = 6; }));
+    // With both bounds set, Max must be above Min.
+    p.targets = p.caps = bit(COMFORT);
+    p.minimum[COMFORT] = -6;
+    p.maximum[COMFORT] = -1;
+    CHECK(af_valid_problem(&p));
+    p.maximum[COMFORT] = -6;
+    CHECK(!af_valid_problem(&p));
+}
+
 }  // namespace
 
 // Give a test's name as the argument to run only that one.
@@ -720,6 +843,12 @@ int main(int argc, char** argv) {
     TEST(unreachable_target),
     TEST(quick_starts_over_limit),
     TEST(quick_tells_empty_from_none),
+    TEST(rules_fits),
+    TEST(rules_rebuild),
+    TEST(rules_dependencies),
+    TEST(rules_inverted),
+    TEST(rules_bounds_text),
+    TEST(rules_validation),
     };
     int ran = 0;
     for (const auto& [name, test] : tests)

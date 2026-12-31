@@ -186,10 +186,10 @@ static void update(void* ui) {
            install_hook(0x1a0880,0,(void*)ui_furniture_hover,(void**)&original_furniture_hover,40,"AutoFurniture.Hover"))ui_enabled=1;
     }
     if(initialized!=2)return;
-    poll_search();
+    plan_poll();
     if(saved_ui && (ui!=saved_ui||ptr(ptr(ui,0x18),8)!=saved_scene)) {
         undo_ready=0;refresh_pending=0;saved_ui=NULL;
-        InterlockedExchange(&plan_cancel,1);plan_ready=0;
+        plan_drop();
         report("Room changed. Calculate again.");
     }
     if(refresh_pending&&!--refresh_pending){refresh(ui);transaction_verify();}
@@ -256,10 +256,10 @@ __declspec(dllexport) int AutoFurnitureProbeSelfTest(void) {
     if(return_snapshot(source,expected,4,"A"))result|=1024;
     ui_state.selected=0;ui_state.lower=3;ui_state.focus=9;ui_state.action=2;ui_state.pin_page=3;
     memset(ui_state.minimum,'1',sizeof(ui_state.minimum));memset(ui_state.maximum,'2',sizeof(ui_state.maximum));
-    include_utilities=1;pinned_count=2;plan_ready=1;plan_cancel=0;undo_ready=1;
+    include_utilities=1;pinned_count=2;plan_searched=1;undo_ready=1;
     ui_reset();
     if(ui_state.selected!=AF_ALL_STATS||ui_state.lower||ui_state.focus!=-1||ui_state.action||ui_state.pin_page||
-       include_utilities||pinned_count||plan_ready||!plan_cancel||!undo_ready)result|=2048;
+       include_utilities||pinned_count||plan_searched||!undo_ready)result|=2048;
     for(int i=0;i<AF_STATS;i++)if(ui_state.minimum[i][0]||ui_state.maximum[i][0])result|=2048;
     undo_ready=0;
     for(unsigned i=0;i<sizeof(panel_boxes)/sizeof(*panel_boxes);i++) {
@@ -268,12 +268,11 @@ __declspec(dllexport) int AutoFurnitureProbeSelfTest(void) {
     }
     if(ui_available(1,19)||ui_available(1,20)||!ui_available(1,18))result|=4096;
     ui_state.selected=0;if(ui_available(1,6)||ui_available(1,18))result|=4096;
-    ui_state.selected=AF_ALL_STATS;plan_ready=1;
+    ui_state.selected=AF_ALL_STATS;plan_searched=1;plan_view.has_layout=1;
     if(!ui_available(1,19))result|=4096;
-    plan_worker=(HANDLE)1;
-    for(int i=18;i<24;i++)if(ui_available(1,i))result|=4096;
-    if(!ui_available(1,17))result|=4096;
-    plan_worker=NULL;plan_ready=0;ui_state.pin_page=0;ui_state.pin_total=10;
+    plan_view.running=1;
+    for(int i=0;i<24;i++)if(ui_available(1,i)!=(i==0||i==18))result|=4096;
+    memset(&plan_view,0,sizeof(plan_view));plan_searched=0;ui_state.pin_page=0;ui_state.pin_total=10;
     if(ui_available(2,1)||!ui_available(2,2))result|=4096;
     ui_state.pin_page=1;if(!ui_available(2,1)||ui_available(2,2))result|=4096;
     ui_state.pin_page=ui_state.pin_total=0;
@@ -283,29 +282,32 @@ __declspec(dllexport) int AutoFurnitureProbeSelfTest(void) {
     if(strcmp(ui_status,"Returned 2 items to inventory."))result|=8192;
     report("UNDO PASS: verified.");report("UNDO SETTLED: verified.");
     if(strcmp(ui_status,"Previous layout restored."))result|=8192;
+    /* The end of a search: nothing allowed, targets unmet, all met. */
     for(int i=0;i<3;i++) {
-        problem.targets=i?1:0;problem.minimum[0]=10;
-        problem.caps=i==2?1:0;problem.maximum[0]=5;search.best.stats[0]=9;
-        plan_cancel=0;plan_worker=CreateEventW(NULL,TRUE,TRUE,NULL);
-        if(!plan_worker){result|=8192;break;}
-        poll_search();
-        const char* expected=i==2?"No layout found within Max. Raise a limit or unpin furniture.":
-            i==1?"Calculation complete. Some Min targets are still unmet.":"Calculation complete.";
-        if(plan_worker||!plan_ready||strcmp(ui_status,expected))result|=8192;
-    }
-    /* Lowered Comfort: Min is the limit and Max the target. */
-    for(int i=0;i<3;i++) {
-        problem.selected=problem.lower=1;problem.targets=i==2?1:0;problem.minimum[0]=10;
-        problem.caps=i?1:0;problem.maximum[0]=5;search.best.stats[0]=9;
-        plan_cancel=0;plan_worker=CreateEventW(NULL,TRUE,TRUE,NULL);
-        if(!plan_worker){result|=16384;break;}
-        poll_search();
-        const char* expected=i==2?"No layout found within your limits. Change a limit or unpin furniture.":
+        plan_view.has_layout=i>0;plan_view.shortfall=i==1;
+        plan_finished();
+        const char* expected=i==0?"No layout found within your limits. Change a limit or unpin furniture.":
             i==1?"Calculation complete. Some targets are still unmet.":"Calculation complete.";
-        if(plan_worker||!plan_ready||strcmp(ui_status,expected))result|=16384;
+        if(strcmp(ui_status,expected))result|=16384;
     }
-    problem.selected=problem.lower=0;
-    problem.targets=problem.caps=0;problem.minimum[0]=problem.maximum[0]=search.best.stats[0]=0;
+    memset(&plan_view,0,sizeof(plan_view));
+    /* The real search, linked into this DLL: one piece in an empty room. Only this self test
+       may wait for a search. */
+    static AFLayout empty;
+    memset(&problem,0,sizeof(problem));
+    problem.width=2;problem.height=problem.count=1;problem.selected=1;
+    problem.shape[0].count=problem.shape[0].solid=1;problem.shape[0].cells[0]=(AFCell){0,0,1};
+    problem.shape[0].stats[0]=3;
+    if(!plan_begin(&empty))result|=32768;
+    else {
+        for(ULONGLONG until=GetTickCount64()+10000;plan_running()&&GetTickCount64()<until;) {
+            Sleep(10);plan_poll();
+            /* Nothing can beat the one piece, so there is no need to use the whole search time. */
+            if(plan_view.has_layout&&plan_view.total==3)af_search_stop();
+        }
+        if(!plan_ready()||plan_view.failed||plan_view.total!=3||!plan_view.best.placement[0].used)result|=32768;
+    }
+    plan_drop();memset(&problem,0,sizeof(problem));
     ui_invalidate();
     base=real_base;VirtualFree(fake,0,MEM_RELEASE);return result;
 }

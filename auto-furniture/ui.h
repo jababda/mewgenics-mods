@@ -131,21 +131,29 @@ static int ui_target(const UIBox* boxes,unsigned count,double p[2]) {
 }
 static int ui_available(int modal,int at) {
     if(modal==2)return at!=1&&at!=2?1:at==1?ui_state.pin_page>0:(ui_state.pin_page+1)*9<ui_state.pin_total;
+    /* During a search only close and Stop work, so a stray click cannot lose it. */
+    if(plan_running())return at==0||at==18;
     if(at>=6&&at<16)return !!(ui_state.selected&(1u<<((at-6)/2)));
-    if(at==18)return !plan_worker&&ui_state.selected;
-    if(at==19)return !plan_worker&&plan_ready&&af_within_caps(&problem,search.best.stats);
-    if(at==20)return !plan_worker&&undo_ready;
-    if(at>=21)return !plan_worker;
+    if(at==18)return !!ui_state.selected;
+    if(at==19)return plan_ready()&&af_allowed(&problem,plan_view.best.stats);
+    if(at==20)return undo_ready;
     return 1;
 }
-static int ui_live(void) {
+/* The player is placing furniture on the screen this state belongs to. */
+static int ui_furniture_mode(void) {
     if(!ui_enabled||initialized!=2||!ui_state.allowed||!ui_state.owner||
        generation(ui_state.owner)!=ui_state.generation)return 0;
-    byte covered=1,paused=1,editing=0;
-    return read_bytes((byte*)ui_state.owner+0x78,&editing,1)&&editing&&
-           read_bytes((byte*)ui_state.scene+0x4da,&covered,1)&&!covered&&
+    byte editing=0;
+    return read_bytes((byte*)ui_state.owner+0x78,&editing,1)&&editing;
+}
+/* No other screen covers the house and it is not paused. */
+static int ui_uncovered(void) {
+    byte covered=1,paused=1;
+    return read_bytes((byte*)ui_state.scene+0x4da,&covered,1)&&!covered&&
            read_bytes((byte*)ui_state.scene+0x4b0,&paused,1)&&!paused;
 }
+/* The mod's controls are on screen and take input. */
+static int ui_live(void) {return ui_furniture_mode()&&ui_uncovered();}
 enum {UI_SELECT,UI_RESET,UI_CLOSE,UI_CHECK,UI_UNCHECK};
 static void ui_sound(int action) {
     static const char* events[]={"SelectorWidget_Button_Left_Click","Button_Settings_Back_Click",
@@ -167,14 +175,18 @@ static void ui_feedback(Control* c,int modal) {
     int at=ui_target(boxes,count,p);
     if(at>=0&&ui_available(modal,at))control_feedback(c,at,ui_pressed()?1:0);
 }
-static void ui_close(void) {
-    InterlockedExchange(&plan_cancel,1);
-    ui_state.modal=0;ui_state.focus=-1;control_hide(&ui_state.panel);control_hide(&ui_state.pins);
+/* Takes the panel and Pins off the screen. What is open stays open. */
+static void ui_hide_panel(void) {
+    control_hide(&ui_state.panel);control_hide(&ui_state.pins);
     control_hide(&ui_state.shade);
     for(int i=0;i<AF_STATS;i++){control_hide(&ui_state.stats[i]);control_hide(&ui_state.result_stats[i]);}
     for(int i=0;i<9;i++)control_hide(&ui_state.pin_rows[i]);
 }
-static void ui_invalidate(void) {InterlockedExchange(&plan_cancel,1);plan_ready=0;ui_return_count=0;snprintf(ui_status,sizeof(ui_status),"Ready.");}
+static void ui_close(void) {
+    /* A Calculate or Apply still waiting for the next update goes with the panel. */
+    plan_drop();ui_state.modal=0;ui_state.focus=-1;ui_state.action=0;ui_hide_panel();
+}
+static void ui_invalidate(void) {plan_drop();ui_return_count=0;snprintf(ui_status,sizeof(ui_status),"Ready.");}
 static void ui_reset(void) {
     ui_state.selected=AF_ALL_STATS;ui_state.lower=0;ui_state.focus=-1;ui_state.action=0;ui_state.pin_page=0;
     memset(ui_state.minimum,0,sizeof(ui_state.minimum));memset(ui_state.maximum,0,sizeof(ui_state.maximum));
@@ -197,7 +209,8 @@ static int ui_bounds(double minimum[AF_STATS],double maximum[AF_STATS],unsigned*
     return 1;
 }
 static void ui_blur(void) {
-    if(ui_state.focus>=0) {
+    /* Checking a bound can drop the result, which a click must not do to a search. */
+    if(ui_state.focus>=0&&!plan_running()) {
         double minimum[AF_STATS]={0},maximum[AF_STATS]={0};unsigned targets,caps;
         ui_bounds(minimum,maximum,&targets,&caps);
     }
@@ -232,6 +245,7 @@ static void ui_action(void* ui) {
         double minimum[AF_STATS]={0},maximum[AF_STATS]={0};unsigned targets=0,caps=0;
         if(!ui_bounds(minimum,maximum,&targets,&caps))return;
         if(!ui_state.selected){report("Select at least one stat.");return;}
+        ui_state.focus=-1;
         preview(ui,ui_state.room,ui_state.selected,ui_state.lower&ui_state.selected,targets,minimum,caps,maximum);
     } else if(action==2)apply_plan(ui);
     else if(action==3){ui_invalidate();undo(ui);}
@@ -246,11 +260,11 @@ typedef struct {
 static PanelContent panel_content;
 static void ui_panel_content(void) {
     PanelContent next={0};next.selected=ui_state.selected;next.lower=ui_state.lower;next.language=af_text_revision;
-    next.returned=ui_return_count;next.focus=ui_state.focus;next.ready=plan_ready;next.utility=include_utilities;
+    next.returned=ui_return_count;next.focus=ui_state.focus;next.ready=plan_ready();next.utility=include_utilities;
     memcpy(next.minimum,ui_state.minimum,sizeof(next.minimum));memcpy(next.maximum,ui_state.maximum,sizeof(next.maximum));
     memcpy(next.room,ui_state.room,sizeof(next.room));memcpy(next.status,ui_status,sizeof(next.status));
-    if(plan_ready) {
-        memcpy(next.before,plan_original_stats,sizeof(next.before));memcpy(next.best,search.best.stats,sizeof(next.best));
+    if(next.ready) {
+        memcpy(next.before,plan_original_stats,sizeof(next.before));memcpy(next.best,plan_view.best.stats,sizeof(next.best));
     }
     if(ui_state.panel.content_ready&&!memcmp(&next,&panel_content,sizeof(next)))return;
     int ok=1;
@@ -275,18 +289,18 @@ static void ui_panel_content(void) {
         ok&=control_text(&ui_state.panel,2+i*5,key,value);
         snprintf(key,16,"max%d",i);snprintf(value,40,"%s%s",ui_state.maximum[i],ui_state.focus==i*2+1?"|":"");
         ok&=control_text(&ui_state.panel,3+i*5,key,value);
-        snprintf(key,16,"old%d",i);snprintf(value,40,plan_ready?"%.1f":"-",plan_original_stats[i]);
+        snprintf(key,16,"old%d",i);snprintf(value,40,next.ready?"%.1f":"-",plan_original_stats[i]);
         ok&=control_text(&ui_state.panel,4+i*5,key,value);
-        snprintf(key,16,"new%d",i);snprintf(value,40,plan_ready?"%.1f":"-",plan_ready?search.best.stats[i]:0);
+        snprintf(key,16,"new%d",i);snprintf(value,40,next.ready?"%.1f":"-",next.best[i]);
         ok&=control_text(&ui_state.panel,5+i*5,key,value);
         snprintf(key,16,"delta%d",i);value[0]=0;
-        if(plan_ready) {
-            double delta=search.best.stats[i]-plan_original_stats[i];
+        if(next.ready) {
+            double delta=next.best[i]-plan_original_stats[i];
             snprintf(value,40,fabs(delta)<0.05?"%.1f":"%+.1f",fabs(delta)<0.05?0.0:delta);
         }
         ok&=control_text(&ui_state.panel,4+5*AF_STATS+i,key,value);
     }
-    ok&=control_text(&ui_state.panel,3+5*AF_STATS,"change",plan_ready?af_text(AF_CHANGE):"");
+    ok&=control_text(&ui_state.panel,3+5*AF_STATS,"change",next.ready?af_text(AF_CHANGE):"");
     ok&=control_text(&ui_state.panel,1+5*AF_STATS,"utility",include_utilities?"X":"");
     if(strcmp(ui_state.status_source,ui_status)||ui_state.status_count!=ui_return_count||ui_state.text_revision!=af_text_revision) {
         af_status(ui_state.status_label);af_copy(ui_state.status_source,sizeof(ui_state.status_source),ui_status);
@@ -328,10 +342,13 @@ static void ui_update(void* ui) {
         ui_reset();
         void* inv=NULL;unsigned n=0;ui_state.allowed=capture(current,&n,&inv);
     }
-    if(!ui_live()) {
+    int furnishing=ui_furniture_mode();
+    if(!furnishing||!ui_uncovered()) {
         ui_state.text_ready=0;
         for(unsigned i=0;i<ui_state.count;i++)control_hide(&ui_state.icons[i]);
-        ui_close();control_hide(&ui_state.hint);return;
+        /* Behind a pause menu the panel only hides, and a search goes on. */
+        if(furnishing)ui_hide_panel();else ui_close();
+        control_hide(&ui_state.hint);return;
     }
     if(!ui_state.text_ready){af_load_texts();ui_state.text_ready=1;}
     if(!rooms(scene,ui_state.rooms,&ui_state.count))return;
@@ -376,7 +393,7 @@ static void ui_update(void* ui) {
     control_show(&ui_state.panel,"AFPanel",x,y,s,42);
     for(int i=0;i<AF_STATS;i++) {
         control_stat(&ui_state.stats[i],i,73,107+i*44,s*0.4);
-        if(plan_ready)control_stat(&ui_state.result_stats[i],i,104+i*94,490,s*0.26);
+        if(plan_ready())control_stat(&ui_state.result_stats[i],i,104+i*94,490,s*0.26);
         else control_hide(&ui_state.result_stats[i]);
     }
     ui_panel_content();
@@ -390,6 +407,7 @@ static unsigned char ui_input(void* input,void* event) {
         if(type==768) {
             int key=integer(event,0x18);
             if(key==41){ui_sound(UI_CLOSE);if(ui_state.modal==2)ui_state.modal=1;else ui_close();}
+            else if(plan_running()){} /* Typing, Tab and focus wait for the search. */
             else if(ui_state.modal==1&&key==43) {
                 int next=ui_state.focus;ui_blur();
                 for(int i=0;i<2*AF_STATS;i++) {
@@ -450,6 +468,8 @@ static unsigned char ui_input(void* input,void* event) {
             if(at>=6&&at<16){ui_state.focus=at-6;ui_sound(UI_SELECT);return 0;}
             if(at==16){include_utilities=!include_utilities;ui_sound(include_utilities?UI_CHECK:UI_UNCHECK);ui_invalidate();}
             if(at==17){ui_sound(UI_RESET);ui_reset();return 0;}
+            /* Stop at once: queued for the next update, it could become a new calculation. */
+            if(at==18&&plan_running()){ui_sound(UI_SELECT);af_search_stop();return 0;}
             if(at>=18){ui_sound(UI_SELECT);ui_state.action=at-17;}
             return 0;
         }

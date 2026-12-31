@@ -1,12 +1,14 @@
-#include "rules.h"
+#include "search/search_api.h"
 typedef struct {char data[16];uint64_t size,capacity;} GameString;
 static const char* stat_names[AF_STATS]={"Comfort","Stimulation","Health","Evolution","Appeal"};
 static AFProblem problem;
-static AFSearch search;
+/* The last view of the search, refreshed once per update. It is the only record of whether a
+   search is running and what it found. */
+static AFSearchView plan_view;
+static int plan_searched; /* a search was made for this panel */
 static Item plan_items[MAX_ITEMS];
 static unsigned plan_count,plan_indices[AF_ITEMS];
 static byte* plan_room;
-static int plan_ready;
 static void* plan_ui;
 static void* plan_scene;
 static uint64_t plan_generation;
@@ -14,43 +16,42 @@ static int include_utilities;
 static uint64_t pinned_ids[MAX_ITEMS];
 static unsigned pinned_count;
 static double plan_original_stats[AF_STATS];
-static HANDLE plan_worker;
-static volatile LONG plan_cancel;
-static int search_stopped(void* deadline) {
-    return InterlockedCompareExchange(&plan_cancel,0,0)||GetTickCount64()>=*(ULONGLONG*)deadline;
+static int plan_running(void) {return plan_view.running;}
+/* There is a result that can be applied. */
+static int plan_ready(void) {return plan_searched&&!plan_view.running&&plan_view.has_layout;}
+/* Ends any search and forgets its result. */
+static void plan_drop(void) {
+    if(!plan_searched)return;
+    af_search_abandon();plan_searched=0;memset(&plan_view,0,sizeof(plan_view));
 }
-static DWORD WINAPI search_worker(void* ignored) {
-    (void)ignored;ULONGLONG until=GetTickCount64()+1200;
-    /* Reserve part of the same budget for gap and utility fill; closing cancels every phase. */
-    int utilities=0;for(int i=0;i<problem.count;i++)utilities|=problem.shape[i].utility;
-    ULONGLONG deadline=until-100-(utilities?100:0);
-    search.stop=search_stopped;search.stop_context=&deadline;
-    /* Packing is faster per trial, so let the time budget, not a trial count, end the search. */
-    while(search.iterations<20000&&!af_stopped(&search))af_step(&problem,&search);
-    deadline=until-(utilities?100:0);
-    if(!af_stopped(&search))af_fill_gaps(&problem,&search);
-    deadline=until;
-    if(!af_stopped(&search))af_fill_utilities(&problem,&search);
-    search.stop=NULL;search.stop_context=NULL;
-    return 0;
+/* Starts searching the captured problem. */
+static int plan_begin(const AFLayout* start) {
+    plan_drop();
+    if(!af_search_begin(&problem,start))return 0;
+    /* Running from now, so that the next update notices the end even of a very short search. */
+    plan_searched=1;plan_view.running=1;
+    return 1;
 }
-static void poll_search(void) {
-    if(!plan_worker||WaitForSingleObject(plan_worker,0)!=WAIT_OBJECT_0)return;
-    CloseHandle(plan_worker);plan_worker=NULL;
-    if(InterlockedCompareExchange(&plan_cancel,0,0)){plan_ready=0;return;}
-    plan_ready=1;
-    /* Lowered stats use Min as their limit and Max as their target, so name neither then. */
-    int lowered=!!(problem.lower&problem.selected);
-    if(!af_within_caps(&problem,search.best.stats)) {
-        report(lowered?"No layout found within your limits. Change a limit or unpin furniture.":
-            "No layout found within Max. Raise a limit or unpin furniture.");return;
+static void plan_finished(void) {
+    if(log_message) {
+        const double* base_stats=plan_original_stats;
+        const char* note=plan_view.failed?" (the search failed)":"";
+        if(plan_view.has_layout) {
+            const double* best=plan_view.best.stats;
+            log_message("AutoFurniture","Search ended%s: base %.1f %.1f %.1f %.1f %.1f; best %.1f %.1f %.1f %.1f %.1f; shortfall %d, total %d",
+                note,base_stats[0],base_stats[1],base_stats[2],base_stats[3],base_stats[4],
+                best[0],best[1],best[2],best[3],best[4],plan_view.shortfall,plan_view.total);
+        } else log_message("AutoFurniture","Search ended%s: base %.1f %.1f %.1f %.1f %.1f; no layout within the limits",
+            note,base_stats[0],base_stats[1],base_stats[2],base_stats[3],base_stats[4]);
     }
-    if(log_message)log_message("AutoFurniture","Best found: %.1f %.1f %.1f %.1f %.1f; %u trials",
-        search.best.stats[0],search.best.stats[1],search.best.stats[2],search.best.stats[3],search.best.stats[4],search.iterations);
-    int shortfall=0;
-    for(int i=0;i<AF_STATS;i++)if(af_short_of_target(&problem,i,search.best.stats[i])>1e-9)shortfall=1;
-    report(!shortfall?"Calculation complete.":lowered?"Calculation complete. Some targets are still unmet.":
-        "Calculation complete. Some Min targets are still unmet.");
+    if(!plan_view.has_layout)report("No layout found within your limits. Change a limit or unpin furniture.");
+    else report(plan_view.shortfall?"Calculation complete. Some targets are still unmet.":"Calculation complete.");
+}
+/* Takes a fresh view of the search and reports its end once. Never waits. */
+static void plan_poll(void) {
+    int was_running=plan_running();
+    af_search_view(&plan_view);
+    if(was_running&&!plan_running())plan_finished();
 }
 static int pinned(uint64_t id) {
     for(unsigned i=0;i<pinned_count;i++)if(pinned_ids[i]==id)return 1;return 0;
@@ -104,8 +105,8 @@ static int room_stats(byte* room,double stats[AF_STATS]) {
     return 1;
 }
 static void preview(void* ui,const char* room_name,unsigned selected,unsigned lower,unsigned targets,const double minimum[AF_STATS],unsigned caps,const double maximum[AF_STATS]) {
-    if(plan_worker){report("Searching...");return;}
-    plan_ready=0;
+    if(plan_running()){report("Searching...");return;}
+    plan_drop();
     void* inv=NULL;byte* live[MAX_ITEMS];unsigned n=0;byte* scene=ptr(ptr(ui,0x18),8);
     if(!capture(plan_items,&plan_count,&inv)||!pieces(scene,live,&n)){report("Cannot read the room. Finish moving furniture and try again.");return;}
     plan_ui=ui;plan_scene=scene;
@@ -180,38 +181,34 @@ static void preview(void* ui,const char* room_name,unsigned selected,unsigned lo
     if(!room_stats(plan_room,problem.base)){report("Cannot read the room's stats.");return;}
     for(int i=0;i<problem.count;i++)if(initial.placement[i].used)
         for(int j=0;j<AF_STATS;j++)problem.base[j]-=problem.shape[i].stats[j];
-    if(!af_valid_problem(&problem)||!af_rebuild(&problem,&initial,search.grid,0)) {
+    byte grid[AF_CELLS];
+    if(!af_valid_problem(&problem)||!af_rebuild(&problem,&initial,grid,0)) {
         report("Cannot verify the current layout. Furniture has not been moved.");return;
     }
     byte native_grid[AF_CELLS];
     if(!read_bytes(ptr(plan_room,0xe8),native_grid,(size_t)problem.width*problem.height)||
-       memcmp(native_grid,search.grid,(size_t)problem.width*problem.height)) {
+       memcmp(native_grid,grid,(size_t)problem.width*problem.height)) {
         report("Furniture positions do not match the room. Nothing has been moved.");return;
     }
     if(log_message)log_message("AutoFurniture","PREVIEW BASE: %.1f %.1f %.1f %.1f %.1f; %d available, %u fixed, grid %dx%d",
         initial.stats[0],initial.stats[1],initial.stats[2],initial.stats[3],initial.stats[4],problem.count,fixed,problem.width,problem.height);
     memcpy(plan_original_stats,initial.stats,sizeof(plan_original_stats));
-    if(!af_start(&problem,&search,&initial)){report("Cannot search this layout. Furniture has not been moved.");return;}
-    InterlockedExchange(&plan_cancel,0);
-    plan_worker=CreateThread(NULL,0,search_worker,NULL,0,NULL);
-    report(plan_worker?"Searching...":"Search could not start.");
+    af_drop_inverted(&problem,&initial,grid);
+    report(plan_begin(&initial)?"Searching...":"Search could not start.");
 }
 static void apply_plan(void* ui) {
     uint64_t generation=0;
-    if(plan_worker||!plan_ready||ui!=plan_ui||ptr(ptr(ui,0x18),8)!=plan_scene||
+    if(!plan_ready()||ui!=plan_ui||ptr(ptr(ui,0x18),8)!=plan_scene||
        !read_bytes((byte*)ui-8,&generation,8)||generation!=plan_generation) {
         report("Result expired. Calculate again before applying.");return;
     }
-    if(!af_within_caps(&problem,search.best.stats)) {
-        report(problem.lower&problem.selected?"This layout breaks a limit and cannot be applied.":
-            "This layout exceeds Max and cannot be applied.");return;
-    }
-    for(int i=0;i<problem.count;i++)if(search.best.placement[i].used&&search.best.placement[i].sy!=1) {
+    if(!af_allowed(&problem,plan_view.best.stats)) {report("This layout breaks a limit and cannot be applied.");return;}
+    for(int i=0;i<problem.count;i++)if(plan_view.best.placement[i].used&&plan_view.best.placement[i].sy!=1) {
         report("Cannot apply a layout with upside-down furniture.");return;
     }
     double stats[AF_STATS];
     if(!room_stats(plan_room,stats)||memcmp(stats,plan_original_stats,sizeof(stats))) {
-        plan_ready=0;report("Room stats changed. Calculate again.");return;
+        plan_drop();report("Room stats changed. Calculate again.");return;
     }
     unsigned n=0;void* inv=NULL;
     if(!capture(current,&n,&inv)||n!=plan_count){report("Inventory changed. Calculate again.");return;}
@@ -219,7 +216,8 @@ static void apply_plan(void* ui) {
         unsigned j=0;while(j<plan_count&&current[i].id!=plan_items[j].id)j++;
         if(j==plan_count||!equal(&current[i],&plan_items[j])){report("Furniture changed. Calculate again.");return;}
     }
-    if(!af_rebuild(&problem,&search.best,search.grid,0)||!transaction_begin(ui)||count!=plan_count) {
+    byte planned[AF_CELLS];
+    if(!af_rebuild(&problem,&plan_view.best,planned,0)||!transaction_begin(ui)||count!=plan_count) {
         report("The room changed or is busy. Finish moving furniture, then calculate again.");return;
     }
     for(unsigned i=0;i<count;i++) {
@@ -230,17 +228,17 @@ static void apply_plan(void* ui) {
     for(int i=0;i<problem.count;i++) {
         unsigned at=0;while(at<count&&after[at].id!=plan_items[plan_indices[i]].id)at++;
         if(at==count)return;
-        AFPlacement v=search.best.placement[i];Item* item=&after[at];
+        AFPlacement v=plan_view.best.placement[i];Item* item=&after[at];
         if(!v.used){item->room[0]=0;continue;}
         if(!item->room[0])item->placement[4]=(int)count+i;
         strcpy(item->room,room_name);
         item->placement[0]=v.x;item->placement[1]=v.y;item->placement[2]=v.sx;item->placement[3]=v.sy;
     }
-    normalize_orders(after,count);plan_ready=0;
+    normalize_orders(after,count);plan_drop();
     if(!transaction_apply())return;
     byte native_grid[AF_CELLS];
     if(!read_bytes(ptr(plan_room,0xe8),native_grid,(size_t)problem.width*problem.height)||
-       memcmp(native_grid,search.grid,(size_t)problem.width*problem.height)) {
+       memcmp(native_grid,planned,(size_t)problem.width*problem.height)) {
         int restored=transaction_restore(before)&&transaction_grids(0,0);
         undo_ready=0;transaction_check=0;
         report(restored?"Placement differed from the calculated layout. Original layout restored.":"Could not restore the layout. Stop editing and check your save backup.");return;

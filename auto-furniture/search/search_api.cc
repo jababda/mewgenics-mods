@@ -1,7 +1,6 @@
 // The search behind a C interface. Each search has one Session, shared by the thread running
 // it and by the interface. Abandoning or beginning again only lets go of the Session: the
 // thread ends by itself, and what it finds can no longer be seen. So nothing here ever waits.
-#include "goal.h"  // first: it includes rules.h
 #include "search_api.h"
 
 #include <atomic>
@@ -9,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include "goal.h"
 #include "problem.h"
 #include "quick.h"
 #include "search_hooks.h"
