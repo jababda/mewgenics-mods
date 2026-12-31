@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -18,6 +19,18 @@
 
 #define CHECK(condition) \
     do { if (!(condition)) { std::printf("FAIL line %d: %s\n", __LINE__, #condition); std::exit(1); } } while (0)
+
+// Lets a test make memory run out on every thread but its own.
+static std::atomic<bool> fail_other_threads{false};
+static thread_local bool main_thread = false;
+
+void* operator new(std::size_t size) {
+    if (fail_other_threads && !main_thread) throw std::bad_alloc();
+    if (void* memory = std::malloc(size ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -271,7 +284,7 @@ std::optional<Layout> checked_quick(const Problem& problem) {
     std::optional<Score> last;
     Layout reported;
     std::atomic<int> inside{0};
-    auto best = quick_search(problem, stop, [&](const Layout& layout, Score value) {
+    auto [best, failed] = quick_search(problem, stop, [&](const Layout& layout, Score value) {
         CHECK(inside.fetch_add(1) == 0);
         CHECK(places_in_order(problem.rules, layout));
         CHECK(layout_allowed(problem.rules, layout));
@@ -282,6 +295,7 @@ std::optional<Layout> checked_quick(const Problem& problem) {
         reported = layout;
         inside.fetch_sub(1);
     }, progress);
+    CHECK(!failed);
     CHECK(best.has_value() == last.has_value());
     if (best) {
         CHECK(places_in_order(problem.rules, *best));
@@ -297,7 +311,7 @@ void placements_group_identical_pieces() {
     add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, 1);
     add_piece(*problem, {{1, 0, 1}, {0, 0, 1}}, APPEAL, 1);
     add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, 2);
-    const Placements list = list_placements(problem->rules, std::atomic<bool>{false});
+    const Placements list = list_placements(problem->rules, [] { return true; });
     CHECK(list.kinds.size() == 2);
     CHECK((list.kinds[0].pieces == std::vector<int>{0, 1}));
     // Mirroring a symmetric block covers the same squares, so each kind has two positions.
@@ -397,7 +411,9 @@ std::chrono::milliseconds stop_latency(const Problem& problem, int delay_ms, std
         stopped = Clock::now();
         stop = true;
     });
-    best = quick_search(problem, stop, [](const Layout&, Score) {}, progress);
+    SearchResult result = quick_search(problem, stop, [](const Layout&, Score) {}, progress);
+    CHECK(!result.failed);
+    best = std::move(result.best);
     const Clock::time_point returned = Clock::now();
     stopper.join();
     const auto latency = std::chrono::duration_cast<std::chrono::milliseconds>(returned - stopped);
@@ -444,6 +460,91 @@ void stop_during_search() {
         CHECK(stop_latency(*problem, delay, best, progress) < std::chrono::milliseconds(250));
         CHECK(best && !best->empty());
     }
+}
+
+// One large shape alone has thousands of positions, each costing as many steps as it has cells.
+void add_large_shapes(Problem& problem, int kinds) {
+    for (int i = 0; i < kinds; i++) {
+        add_piece(problem, {}, APPEAL, i + 1);
+        AFShape& shape = problem.rules.shape[i];
+        for (int cell = 0; cell < 576; cell++)
+            shape.cells[cell] = {static_cast<unsigned char>(cell % 24), static_cast<unsigned char>(cell / 24), 1};
+        shape.count = shape.solid = 576;
+    }
+}
+
+// A single shape can have thousands of positions, so it is not enough to ask between shapes.
+void listing_stops_within_a_shape() {
+    auto problem = room(64, 64, bit(APPEAL), 0);
+    add_large_shapes(*problem, 1);
+    int asked = 0;
+    const Placements list = list_placements(problem->rules, [&] { return ++asked < 40; });
+    // The whole shape fits in 41 rows of 41 positions.
+    CHECK(!list.all.empty() && list.all.size() < 41 * 41);
+    CHECK(list.kinds[0].count == static_cast<int>(list.all.size()));
+    CHECK(asked == 40);
+}
+
+void stop_during_large_shapes() {
+    auto problem = room(64, 64, bit(APPEAL), 0);
+    add_large_shapes(*problem, 12);
+    problem->max_rounds = 0;
+    problem->seconds = 30;
+    std::optional<Layout> best;
+    std::atomic<int> progress{0};
+    // Well inside the 250 ms a player would notice, to leave room for slower machines.
+    CHECK(stop_latency(*problem, 20, best, progress) < std::chrono::milliseconds(50));
+    CHECK(best && best->empty());
+}
+
+// The bar has to move while a large room is still being listed.
+void progress_during_listing() {
+    auto problem = huge_room();
+    std::optional<Layout> best;
+    std::atomic<int> progress{0};
+    stop_latency(*problem, 200, best, progress);
+    CHECK(best && best->size() == 1);  // no search thread had started
+    CHECK(progress > 0 && progress < 1000);
+}
+
+// A room where the search finds something better than the current, empty, layout.
+std::unique_ptr<Problem> improvable() {
+    auto problem = room(8, 4, bit(APPEAL), 0);
+    for (int i = 0; i < 12; i++) add_piece(*problem, {{0, 0, 1}, {1, 0, 1}}, APPEAL, i + 1);
+    problem->max_rounds = 0;
+    problem->seconds = 0.2;
+    return problem;
+}
+
+// Whatever found throws, the search ends normally and keeps what it had found.
+void found_throwing_is_reported() {
+    auto problem = improvable();
+    // Throwing on the first report happens before any thread starts, later ones on a thread.
+    for (int good_reports : {0, 1}) {
+        std::atomic<bool> stop{false};
+        std::atomic<int> progress{0};
+        int reports = 0;
+        const SearchResult result = quick_search(*problem, stop, [&](const Layout&, Score) {
+            if (reports++ >= good_reports) throw 7;
+        }, progress);
+        CHECK(result.failed && result.best);
+        CHECK(places_in_order(problem->rules, *result.best));
+        CHECK(!good_reports || !result.best->empty());
+        CHECK(progress == 1000);
+    }
+}
+
+// Every search thread runs out of memory as it starts.
+void workers_failing_is_reported() {
+    auto problem = improvable();
+    place(*problem, 0, 0, 0);
+    std::atomic<bool> stop{false};
+    std::atomic<int> progress{0};
+    fail_other_threads = true;
+    const SearchResult result = quick_search(*problem, stop, [](const Layout&, Score) {}, progress);
+    fail_other_threads = false;
+    CHECK(result.failed && result.best && result.best->size() == 1);
+    CHECK(progress == 1000);
 }
 
 // Food boxes and the like fill free space afterwards, but only where they harm nothing.
@@ -589,6 +690,7 @@ void quick_tells_empty_from_none() {
 
 // Give a test's name as the argument to run only that one.
 int main(int argc, char** argv) {
+    main_thread = true;
 #define TEST(name) {#name, name}
     const std::pair<const char*, void (*)()> tests[] = {
     TEST(goal_lowered_defaults_to_zero),
@@ -608,6 +710,11 @@ int main(int argc, char** argv) {
     TEST(quick_stops),
     TEST(stop_during_listing),
     TEST(stop_during_search),
+    TEST(listing_stops_within_a_shape),
+    TEST(stop_during_large_shapes),
+    TEST(progress_during_listing),
+    TEST(found_throwing_is_reported),
+    TEST(workers_failing_is_reported),
     TEST(utility_added_last),
     TEST(progress_moves),
     TEST(unreachable_target),

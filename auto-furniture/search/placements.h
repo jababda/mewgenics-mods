@@ -1,6 +1,6 @@
 // Every way a piece could stand in the room. The search chooses from this list.
 #pragma once
-#include <atomic>
+#include <functional>
 #include <vector>
 #include "problem.h"
 
@@ -26,5 +26,6 @@ struct Placements {
 // The room squares a piece covers when placed, in the order Placement keeps them.
 std::vector<AFCell> room_cells(const AFShape& shape, int x, int y, int sx);
 
-// stop is checked between kinds. Kinds not reached by then are listed with no positions.
-Placements list_placements(const AFProblem& problem, const std::atomic<bool>& stop);
+// keep_going is asked often, at least once for every row of positions tried. Once it returns
+// false the listing ends early, leaving positions out.
+Placements list_placements(const AFProblem& problem, const std::function<bool()>& keep_going);

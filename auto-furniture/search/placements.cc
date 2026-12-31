@@ -39,20 +39,26 @@ bool stands(const AFProblem& problem, const AFShape& shape, int x, int y, int sx
     return true;
 }
 
-void add_placements(const AFProblem& problem, int kind, Placements& result) {
+// Returns false if keep_going ended the listing partway.
+bool add_placements(const AFProblem& problem, int kind, const std::function<bool()>& keep_going,
+                    Placements& result) {
     const AFShape& shape = problem.shape[result.kinds[kind].pieces[0]];
     std::set<std::vector<CellKey>> seen;
     result.kinds[kind].first = static_cast<int>(result.all.size());
     // Shape offsets are 0 to 23, so these bounds cover both directions.
+    bool going = true;
     for (int sx : {1, -1})
-        for (int y = -23; y < problem.height; y++)
-            for (int x = -23; x < problem.width + 23; x++) {
+        for (int y = -23; y < problem.height && going; y++) {
+            going = keep_going();
+            for (int x = -23; going && x < problem.width + 23; x++) {
                 if (!stands(problem, shape, x, y, sx)) continue;
                 std::vector<AFCell> cells = room_cells(shape, x, y, sx);
                 if (seen.insert(keys(cells)).second)
                     result.all.push_back({kind, x, y, sx, std::move(cells)});
             }
+        }
     result.kinds[kind].count = static_cast<int>(result.all.size()) - result.kinds[kind].first;
+    return going;
 }
 
 }  // namespace
@@ -67,10 +73,13 @@ std::vector<AFCell> room_cells(const AFShape& shape, int x, int y, int sx) {
     return cells;
 }
 
-Placements list_placements(const AFProblem& problem, const std::atomic<bool>& stop) {
+Placements list_placements(const AFProblem& problem, const std::function<bool()>& keep_going) {
     Placements result;
     std::map<std::tuple<std::vector<CellKey>, std::vector<double>, int>, int> known;
-    for (int i = 0; i < problem.count; i++) {
+    bool going = true;
+    for (int i = 0; i < problem.count && going; i++) {
+        // Grouping thousands of large shapes takes a while too.
+        if (i % 64 == 0) going = keep_going();
         const AFShape& shape = problem.shape[i];
         std::vector<CellKey> cells = keys({shape.cells, shape.cells + shape.count});
         std::sort(cells.begin(), cells.end());
@@ -80,7 +89,7 @@ Placements list_placements(const AFProblem& problem, const std::atomic<bool>& st
         if (added) result.kinds.push_back({});
         result.kinds[entry->second].pieces.push_back(i);
     }
-    for (int kind = 0; kind < static_cast<int>(result.kinds.size()) && !stop; kind++)
-        add_placements(problem, kind, result);
+    for (int kind = 0; kind < static_cast<int>(result.kinds.size()) && going; kind++)
+        going = add_placements(problem, kind, keep_going, result);
     return result;
 }

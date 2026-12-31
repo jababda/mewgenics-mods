@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <exception>
 #include <mutex>
 #include <random>
 #include <set>
@@ -33,7 +32,9 @@ class Best {
     void offer(const Layout& layout, Score score) {
         const std::lock_guard<std::mutex> lock(mutex_);
         if (layout_ && !score.better(score_)) return;
-        layout_ = layout;
+        // Copied first: running out of memory while assigning over the old one would empty it.
+        Layout copy = layout;
+        layout_ = std::move(copy);
         score_ = score;
         found_(*layout_, score_);
     }
@@ -245,6 +246,11 @@ Value evaluate(const AFProblem& rules, const double stats[AF_STATS]) {
     return {result, allowed(rules, stats), result.total - PENALTY * (result.shortfall + broken)};
 }
 
+// The share of the search time used since begin; 1 or more once it is up.
+double used_since(Clock::time_point begin, double seconds) {
+    return std::chrono::duration<double>(Clock::now() - begin).count() / seconds;
+}
+
 // Threads run at slightly different paces; the progress shown must never go back.
 void raise(std::atomic<int>& progress, int value) {
     int seen = progress;
@@ -263,7 +269,7 @@ class Search {
         double current_walk = evaluate(rules_, board_.stats).walk;
         std::optional<Score> mine;  // saves taking the lock for what cannot be a new best
         for (int round = 0; !stop; round++) {
-            const double elapsed = std::chrono::duration<double>(Clock::now() - begin).count() / problem.seconds;
+            const double elapsed = used_since(begin, problem.seconds);
             if (!(elapsed < 1) || (problem.max_rounds && round >= problem.max_rounds)) break;
             raise(progress, static_cast<int>(1000 * elapsed));
             // With a round limit, annealing follows the rounds so that results do not
@@ -348,10 +354,9 @@ class Search {
         // The second pass places what needed furniture that came later in the first.
         for (int pass = 0; pass < 2; pass++)
             for (const auto& [value, number] : order_) {
-                if (stop) return;
                 const Kind& kind = list_.kinds[number];
                 const int start = below(kind.count);
-                for (int i = 0; i < kind.count && !board_.full(number) && !board_.unwanted(number, strict); i++)
+                for (int i = 0; !stop && i < kind.count && !board_.full(number) && !board_.unwanted(number, strict); i++)
                     board_.try_put(kind.first + (start + i) % kind.count);
             }
     }
@@ -363,14 +368,11 @@ class Search {
     std::vector<std::pair<double, int>> order_;  // value and kind, kept to reuse its memory
 };
 
-}  // namespace
-
-std::optional<Layout> quick_search(const Problem& problem, const std::atomic<bool>& stop,
-                                   const std::function<void(const Layout&, Score)>& found,
-                                   std::atomic<int>& progress) {
-    const Clock::time_point begin = Clock::now();
+// Offers the current layout, then everything the search threads find. May throw; an
+// exception on a search thread ends that thread and sets failed.
+void search(const Problem& problem, const std::atomic<bool>& stop, std::atomic<int>& progress,
+            Clock::time_point begin, Best& best, std::atomic<bool>& failed) {
     const AFProblem& rules = problem.rules;
-    Best best(found);
     // What the player has now comes first, so the result is never worse. The empty room
     // is offered too, as it may be the only layout within the limits.
     const Layout current = current_in_order(problem);
@@ -379,36 +381,65 @@ std::optional<Layout> quick_search(const Problem& problem, const std::atomic<boo
         sum_stats(rules, layout, stats);
         if (allowed(rules, stats)) best.offer(layout, score(rules, stats));
     }
-    const Placements list = list_placements(rules, stop);
-    if (!list.all.empty() && !stop) {
-        const std::vector<int> start = to_numbers(rules, list, current);
-        std::vector<std::thread> threads;
-        threads.reserve(problem.threads);
-        // An exception must not leave a thread, nor skip the joins. Running out of memory
-        // ends that thread's search and keeps the best layout found so far.
-        try {
-            for (int i = 0; i < problem.threads; i++)
-                threads.emplace_back([&, i] {
-                    try {
-                        Search(rules, list, i + 1).run(start, begin, problem, stop, progress, best);
-                    } catch (const std::exception&) {
-                    }
-                });
-        } catch (const std::exception&) {  // a thread could not be started
-        }
-        for (std::thread& thread : threads) thread.join();
-    } else if (!stop) {
-        raise(progress, 1000);  // nothing can be placed, so there is nothing to wait for
+    // Listing a large room takes a while, so progress moves here too. It stops short of
+    // 1000, which would say the search is over.
+    const Placements list = list_placements(rules, [&] {
+        raise(progress, static_cast<int>(std::min(999.0, 1000 * used_since(begin, problem.seconds))));
+        return !stop;
+    });
+    if (list.all.empty() || stop) return;
+    const std::vector<int> start = to_numbers(rules, list, current);
+    std::vector<std::thread> threads;
+    threads.reserve(problem.threads);
+    // Nothing may leave a thread, nor skip the joins. Running out of memory ends that
+    // thread's search and keeps the best layout found so far.
+    try {
+        for (int i = 0; i < problem.threads; i++)
+            threads.emplace_back([&, i] {
+                try {
+                    Search(rules, list, i + 1).run(start, begin, problem, stop, progress, best);
+                } catch (...) {
+                    failed = true;
+                }
+            });
+    } catch (...) {  // a thread could not be started; the others carry on
+        failed = true;
     }
+    for (std::thread& thread : threads) thread.join();
+}
+
+}  // namespace
+
+SearchResult quick_search(const Problem& problem, const std::atomic<bool>& stop,
+                          const std::function<void(const Layout&, Score)>& found,
+                          std::atomic<int>& progress) {
+    const Clock::time_point begin = Clock::now();
+    const AFProblem& rules = problem.rules;
+    std::atomic<bool> failed{false};
+    Best best(found);
+    try {
+        search(problem, stop, progress, begin, best, failed);
+    } catch (...) {
+        failed = true;
+    }
+    // Over, however it ended: finished, nothing to place, or nothing able to run.
+    if (!stop) raise(progress, 1000);
     std::optional<Layout> result = best.take();
     if (result) {
-        double stats[AF_STATS];
-        sum_stats(rules, *result, stats);
-        const Score before = score(rules, stats);
-        add_utilities(rules, *result);
-        sum_stats(rules, *result, stats);
-        // The pieces added can improve the score, which counts as one more find.
-        if (score(rules, stats).better(before)) found(*result, score(rules, stats));
+        try {
+            double stats[AF_STATS];
+            sum_stats(rules, *result, stats);
+            const Score before = score(rules, stats);
+            // Filled on a copy, so a failure leaves the layout found by the search.
+            Layout filled = *result;
+            add_utilities(rules, filled);
+            result = std::move(filled);
+            sum_stats(rules, *result, stats);
+            // The pieces added can improve the score, which counts as one more find.
+            if (score(rules, stats).better(before)) found(*result, score(rules, stats));
+        } catch (...) {
+            failed = true;
+        }
     }
-    return result;
+    return {std::move(result), failed};
 }

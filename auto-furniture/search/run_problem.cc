@@ -19,11 +19,13 @@ int main(int argc, char** argv) {
     }
     std::atomic<bool> stop{false};
     std::atomic<int> progress{0};
-    const auto best = quick_search(*problem, stop, [](const Layout&, Score) {}, progress);
+    const auto [best, failed] = quick_search(*problem, stop, [](const Layout&, Score) {}, progress);
+    if (failed) std::fprintf(stderr, "error: the search failed partway\n");
     if (!best) {
         std::puts("none");
-        return 0;
+        return failed;
     }
     for (const Placed& placed : *best) std::printf("%d %d %d %d\n", placed.index, placed.x, placed.y, placed.sx);
     std::puts("done");
+    return failed;
 }
