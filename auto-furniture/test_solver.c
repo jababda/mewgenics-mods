@@ -1,4 +1,4 @@
-#include "solver.h"
+#include "rules.h"
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>

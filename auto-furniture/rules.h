@@ -1,6 +1,7 @@
-/* Pure layout search. No game pointers, ownership changes, or platform calls. */
-#ifndef AF_SOLVER_H
-#define AF_SOLVER_H
+/* Problem types, placement rules and the old layout search, shared by the mod and the solver.
+   No game pointers, ownership changes, or platform calls. */
+#ifndef AF_RULES_H
+#define AF_RULES_H
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -107,6 +108,33 @@ static int af_has_limit(const AFProblem* p,int i) {
 static int af_within_caps(const AFProblem* p,const double stats[AF_STATS]) {
     for(int i=0;i<AF_STATS;i++)if(af_over_limit(p,i,stats[i])>1e-8)return 0;
     return 1;
+}
+/* The exact solver's goal: no limit broken, then least shortfall, then highest total.
+   Only selected stats count. Inline, because the mod does not call these yet. */
+static inline int af_allowed(const AFProblem* p,const double stats[AF_STATS]) {
+    for(int i=0;i<AF_STATS;i++)if((p->selected&(1u<<i))&&af_over_limit(p,i,stats[i])>1e-8)return 0;
+    return 1;
+}
+/* Whole points still missing. A lowered stat aims for 0 unless a Max is set. */
+static inline int af_shortfall(const AFProblem* p,const double stats[AF_STATS]) {
+    int missing=0;
+    for(int i=0;i<AF_STATS;i++)if(p->selected&(1u<<i)) {
+        double gap=0;
+        if(af_lowered(p,i))gap=stats[i]-((p->caps&(1u<<i))?p->maximum[i]:0);
+        else if(p->targets&(1u<<i))gap=p->minimum[i]-stats[i];
+        /* Stats are whole, so a fraction of a target still takes a whole point. */
+        if(gap>1e-8)missing+=(int)ceil(gap-1e-8);
+    }
+    return missing;
+}
+/* Sum of the raised stats. With none raised, lower is better, so minus the lowered sum. */
+static inline int af_total(const AFProblem* p,const double stats[AF_STATS]) {
+    double raised=0,lowered=0;int any_raised=0;
+    for(int i=0;i<AF_STATS;i++)if(p->selected&(1u<<i)) {
+        if(af_lowered(p,i))lowered+=stats[i];
+        else {raised+=stats[i];any_raised=1;}
+    }
+    return (int)lround(any_raised?raised:-lowered);
 }
 /* Caps, minimum targets, selected stats, then unselected stats. */
 static int af_compare(const AFProblem* p,const double a[AF_STATS],const double b[AF_STATS]) {

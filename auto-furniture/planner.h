@@ -1,4 +1,4 @@
-#include "solver.h"
+#include "rules.h"
 typedef struct {char data[16];uint64_t size,capacity;} GameString;
 static const char* stat_names[AF_STATS]={"Comfort","Stimulation","Health","Evolution","Appeal"};
 static AFProblem problem;
