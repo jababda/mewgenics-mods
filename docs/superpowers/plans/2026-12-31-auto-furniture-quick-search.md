@@ -117,7 +117,7 @@ Behaviour:
 
 **Interfaces:** Consumes `plan_view`, `plan_running()`.
 
-- Bar: 24 sprites `bar0` to `bar23` in `AFPanel`, at x `18 + i*23.5`, y 509, 21.5 by 7, colour `CALCULATE_FILL` with the panel's ink colour as a 1-pixel frame around the whole bar. Segment `i` is visible when `progress * 24 > i * 1000`. The whole bar shows only during a search.
+- Bar: 24 sprites `bar0` to `bar23` in `AFPanel`, at x `18 + i*23.5`, y 509, 21.5 by 7, colour `BAR_FILL` (122,158,92) with the panel's ink colour as a 1-pixel frame around the whole bar. Segment `i` is visible when `progress * 24 > i * 1000`. The whole bar shows only during a search.
 - Button 18 shows Stop during a search, else Calculate.
 - Text, keys prefixed `AUTO_FURNITURE_`, in all ten languages:
 

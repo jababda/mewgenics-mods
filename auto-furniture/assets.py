@@ -15,6 +15,7 @@ PIN_HITS = [(558,0,42,48),(18,436,55,36),(85,436,55,36),(450,436,132,36)]
 # Native catparts.swf Rare/Quest item tints, sampled at gray 177 and blended 35% over paper.
 CALCULATE_FILL = (224,219,177,255)
 APPLY_FILL = (187,212,170,255)
+BAR_FILL = (122,158,92,255)  # darker than the button tints, so the bar shows on the paper
 BAR_SEGMENTS = 24  # the search's progress bar, under the status text
 
 
@@ -139,7 +140,7 @@ def build():
     frame = [m.box(x,y,w,h,ink) for x,y,w,h in [(17,508,564,1),(17,516,564,1),(17,509,1,7),(580,509,1,7)]]
     parts.append((m.sprite('barframe',frame,export=False),'barframe'))
     for i in range(BAR_SEGMENTS):
-        segment = m.box(18+i*23.5,509,21.5,7,CALCULATE_FILL)
+        segment = m.box(18+i*23.5,509,21.5,7,BAR_FILL)
         parts.append((m.sprite(f'bar{i}',[segment],export=False),f'bar{i}'))
     m.sprite('AFPanel',m.feedback(parts,PANEL_HITS))
     parts=m.paper(0,0,600,490)+[(m.field(18,10,530,36,27,'Pinned furniture'),'title'),m.field(565,10,30,36,26,'X')]

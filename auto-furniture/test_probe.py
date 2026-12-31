@@ -157,7 +157,8 @@ class Checks(unittest.TestCase):
             paper.assert_any_call(162, 370, 132, 38, fill=assets.APPLY_FILL)
             paper.assert_any_call(0, 0, 32, 32)
             for i in range(24):
-                box.assert_any_call(18+i*23.5, 509, 21.5, 7, assets.CALCULATE_FILL)
+                box.assert_any_call(18+i*23.5, 509, 21.5, 7, assets.BAR_FILL)
+            self.assertEqual(assets.BAR_FILL, (122,158,92,255))
             labels = [call.args[5] for call in field.call_args_list if len(call.args) > 5]
             self.assertIn("Calculate", labels)
             self.assertNotIn("Preview", labels)
